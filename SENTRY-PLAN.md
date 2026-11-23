@@ -28,7 +28,7 @@ Core logic is isolated in a pure TypeScript package exposing `organize(files, ru
 ## Steps
 - [x] 1. Initialize project structure, install dependencies, and configure Vitest with baseline tests, then verify with `npm test`
 - [x] 2. Implement file metadata extraction (extension, name, creation/modification age), then verify with `npm test -- src/metadata.test.ts`
-- [ ] 3. Build the rule engine to match files by type, name pattern, and age threshold, then verify with `npm test -- src/rules.test.ts`
+- [x] 3. Build the rule engine to match files by type, name pattern, and age threshold, then verify with `npm test -- src/rules.test.ts`
 - [ ] 4. Create a dry-run preview module that calculates target paths without moving files, then verify with `npm test -- src/preview.test.ts`
 - [ ] 5. Implement a transaction logger that records every file move operation, then verify with `npm test -- src/transactions.test.ts`
 - [ ] 6. Build the undo manager that reverses logged transactions in exact reverse order, then verify with `npm test -- src/undo.test.ts`
