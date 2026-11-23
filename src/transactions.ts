@@ -14,6 +14,8 @@ export interface TransactionEntry {
   rule?: MatchRule;
   /** Timestamp when the transaction was recorded (ISO string) */
   timestamp: string;
+  /** Whether this entry has been undone */
+  undone: boolean;
 }
 
 /**
@@ -114,6 +116,7 @@ export class TransactionLogger {
       targetPath,
       rule,
       timestamp: new Date().toISOString(),
+      undone: false,
     };
 
     batch.entries.push(entry);
@@ -215,15 +218,19 @@ export class TransactionLogger {
   }
 
   /**
-   * Get all entries from committed batches only.
+   * Get all entries from committed batches only (excluding undone entries).
    *
-   * @returns Committed transaction entries.
+   * @returns Committed transaction entries that haven't been undone.
    */
   getCommittedEntries(): TransactionEntry[] {
     const entries: TransactionEntry[] = [];
     for (const batch of this.batches) {
       if (batch.committed && !batch.rolledBack) {
-        entries.push(...batch.entries);
+        for (const entry of batch.entries) {
+          if (!entry.undone) {
+            entries.push(entry);
+          }
+        }
       }
     }
     return entries;
@@ -325,6 +332,39 @@ export class TransactionLogger {
    */
   hasBatch(batchId: string): boolean {
     return this.batches.some((b) => b.batchId === batchId);
+  }
+
+  /**
+   * Mark a specific batch as rolled back.
+   *
+   * @param batchId - The batch ID to mark as rolled back.
+   * @returns True if the batch was found and marked, false otherwise.
+   */
+  markBatchRolledBack(batchId: string): boolean {
+    const batch = this.batches.find((b) => b.batchId === batchId);
+    if (batch && !batch.rolledBack) {
+      batch.rolledBack = true;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Mark a specific entry as undone.
+   *
+   * @param entryId - The entry ID to mark as undone.
+   * @returns True if the entry was found and marked, false otherwise.
+   */
+  markEntryUndone(entryId: string): boolean {
+    for (const batch of this.batches) {
+      for (const entry of batch.entries) {
+        if (entry.id === entryId) {
+          entry.undone = true;
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /**
