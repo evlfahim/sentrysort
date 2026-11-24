@@ -1,5 +1,5 @@
-import { FileInfo, MatchRule } from './organize';
-import { findMatchingRule } from './rules';
+import { FileInfo } from './organize';
+import { MatchRule, findMatchingRule } from './rules';
 import { resolvePath, getDirectory } from './metadata';
 
 /**

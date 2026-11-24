@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SentrySort</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="app-header">
+        <h1>SentrySort</h1>
+        <p class="subtitle">Rule-driven file organizer</p>
+      </header>
+
+      <main class="app-main">
+        <!-- Directory Selection -->
+        <section class="panel" id="directory-panel">
+          <h2>📂 Source Directory</h2>
+          <div class="directory-row">
+            <input type="text" id="directory-input" placeholder="/home/user/Downloads" />
+            <button id="browse-btn" class="btn btn-secondary">Browse</button>
+            <button id="load-btn" class="btn btn-primary">Load Files</button>
+          </div>
+          <div id="file-count" class="status-bar"></div>
+        </section>
+
+        <!-- Rules Panel -->
+        <section class="panel" id="rules-panel">
+          <div class="panel-header">
+            <h2>⚙️ Rules</h2>
+            <button id="add-rule-btn" class="btn btn-small btn-accent">+ Add Rule</button>
+          </div>
+          <div id="rules-list" class="rules-list"></div>
+          <div id="no-rules" class="empty-state">No rules defined. Add a rule to get started.</div>
+        </section>
+
+        <!-- Actions -->
+        <section class="panel" id="actions-panel">
+          <div class="action-row">
+            <button id="preview-btn" class="btn btn-primary" disabled>👁 Preview</button>
+            <button id="organize-btn" class="btn btn-success" disabled>▶ Organize</button>
+            <button id="undo-btn" class="btn btn-warning" disabled>↩ Undo</button>
+          </div>
+          <div id="progress-bar" class="progress-bar hidden">
+            <div id="progress-fill" class="progress-fill"></div>
+          </div>
+          <div id="action-status" class="status-bar"></div>
+        </section>
+
+        <!-- Preview Grid -->
+        <section class="panel" id="preview-panel">
+          <div class="panel-header">
+            <h2>👁 Preview</h2>
+            <div id="preview-summary" class="preview-summary"></div>
+          </div>
+          <div id="preview-grid" class="preview-grid"></div>
+          <div id="no-preview" class="empty-state">Run a preview to see where files will go.</div>
+        </section>
+
+        <!-- Transaction History -->
+        <section class="panel" id="history-panel">
+          <div class="panel-header">
+            <h2>📜 Transaction History</h2>
+            <button id="clear-history-btn" class="btn btn-small btn-secondary">Clear</button>
+          </div>
+          <div id="history-list" class="history-list"></div>
+          <div id="no-history" class="empty-state">No transactions yet.</div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

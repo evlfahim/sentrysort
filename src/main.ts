@@ -1,0 +1,599 @@
+import { invoke } from '@tauri-apps/api/core';
+
+// ─── Type Aliases (mirroring Rust structs) ──────────────────────────────────
+
+interface FileInfo {
+  path: string;
+  extension: string;
+  name: string;
+  age_in_days: number;
+}
+
+interface MatchRule {
+  id: string;
+  name: string;
+  match_type: 'extension' | 'name' | 'age';
+  value: string;
+  target_dir: string;
+}
+
+interface PreviewEntry {
+  source_path: string;
+  target_path: string;
+  rule: MatchRule;
+  conflict: boolean;
+}
+
+interface PreviewSummary {
+  total_files: number;
+  matched_files: number;
+  unmatched_files: number;
+  conflicts: number;
+  target_directories: string[];
+  previews: PreviewEntry[];
+}
+
+interface MoveResult {
+  file: FileInfo;
+  target_path: string;
+}
+
+interface SkipResult {
+  file: FileInfo;
+  reason: string;
+}
+
+interface ErrorResult {
+  file: FileInfo;
+  error: string;
+}
+
+interface OrganizeResult {
+  moved: MoveResult[];
+  skipped: SkipResult[];
+  errors: ErrorResult[];
+}
+
+interface TransactionEntry {
+  id: string;
+  source_path: string;
+  target_path: string;
+  rule: MatchRule | null;
+  timestamp: string;
+  undone: boolean;
+}
+
+interface TransactionBatch {
+  batch_id: string;
+  entries: TransactionEntry[];
+  committed: boolean;
+  rolled_back: boolean;
+}
+
+interface TransactionLogState {
+  batches: TransactionBatch[];
+  total_entries: number;
+  committed_entries: number;
+  rolled_back_entries: number;
+}
+
+interface UndoEntryResult {
+  entry: TransactionEntry;
+  success: boolean;
+  error: string | null;
+}
+
+interface UndoResult {
+  total: number;
+  success: number;
+  failed: number;
+  results: UndoEntryResult[];
+  errors: string[];
+}
+
+// ─── Application State ───────────────────────────────────────────────────────
+
+interface AppState {
+  directory: string;
+  files: FileInfo[];
+  rules: MatchRule[];
+  preview: PreviewSummary | null;
+  history: TransactionBatch[];
+  undoableCount: number;
+  isProcessing: boolean;
+  tauriAvailable: boolean;
+}
+
+const state: AppState = {
+  directory: '',
+  files: [],
+  rules: [],
+  preview: null,
+  history: [],
+  undoableCount: 0,
+  isProcessing: false,
+  tauriAvailable: false,
+};
+
+// ─── DOM References ──────────────────────────────────────────────────────────
+
+const directoryInput = document.getElementById('directory-input') as HTMLInputElement;
+const browseBtn = document.getElementById('browse-btn') as HTMLButtonElement;
+const loadBtn = document.getElementById('load-btn') as HTMLButtonElement;
+const addRuleBtn = document.getElementById('add-rule-btn') as HTMLButtonElement;
+const rulesList = document.getElementById('rules-list') as HTMLDivElement;
+const noRules = document.getElementById('no-rules') as HTMLDivElement;
+const previewBtn = document.getElementById('preview-btn') as HTMLButtonElement;
+const organizeBtn = document.getElementById('organize-btn') as HTMLButtonElement;
+const undoBtn = document.getElementById('undo-btn') as HTMLButtonElement;
+const progressBar = document.getElementById('progress-bar') as HTMLDivElement;
+const progressFill = document.getElementById('progress-fill') as HTMLDivElement;
+const actionStatus = document.getElementById('action-status') as HTMLDivElement;
+const previewGrid = document.getElementById('preview-grid') as HTMLDivElement;
+const previewSummary = document.getElementById('preview-summary') as HTMLDivElement;
+const noPreview = document.getElementById('no-preview') as HTMLDivElement;
+const historyList = document.getElementById('history-list') as HTMLDivElement;
+const noHistory = document.getElementById('no-history') as HTMLDivElement;
+const clearHistoryBtn = document.getElementById('clear-history-btn') as HTMLButtonElement;
+
+// ─── Utility Functions ───────────────────────────────────────────────────────
+
+function generateId(): string {
+  return Math.random().toString(36).substring(2, 10);
+}
+
+function shortenPath(path: string, maxLen = 60): string {
+  if (path.length <= maxLen) return path;
+  const parts = path.split('/');
+  if (parts.length <= 3) return '...' + path.slice(path.length - maxLen + 3);
+  return parts.slice(0, 2).join('/') + '/.../' + parts[parts.length - 1];
+}
+
+function setProcessing(processing: boolean) {
+  state.isProcessing = processing;
+  loadBtn.disabled = processing;
+  browseBtn.disabled = processing;
+  addRuleBtn.disabled = processing;
+  previewBtn.disabled = processing || state.files.length === 0 || state.rules.length === 0;
+  organizeBtn.disabled = processing || state.files.length === 0 || state.rules.length === 0;
+  undoBtn.disabled = processing || state.undoableCount === 0;
+  if (processing) {
+    progressBar.classList.remove('hidden');
+  } else {
+    progressBar.classList.add('hidden');
+    progressFill.style.width = '0%';
+  }
+}
+
+function setStatus(message: string, type: '' | 'success' | 'error' | 'warning' = '') {
+  actionStatus.textContent = message;
+  actionStatus.className = 'status-bar' + (type ? ` ${type}` : '');
+}
+
+// ─── Tauri Availability Check ────────────────────────────────────────────────
+
+async function checkTauri(): Promise<boolean> {
+  try {
+    // In Tauri, __TAURI__ is available on window
+    if ((window as any).__TAURI__) {
+      state.tauriAvailable = true;
+      return true;
+    }
+  } catch {
+    // Not in Tauri
+  }
+  state.tauriAvailable = false;
+  return false;
+}
+
+// ─── File Listing ────────────────────────────────────────────────────────────
+
+async function browseDirectory() {
+  try {
+    const dir = directoryInput.value.trim();
+    if (!dir) {
+      setStatus('Please enter a directory path.', 'warning');
+      return;
+    }
+    await loadFiles(dir);
+  } catch (err) {
+    setStatus(`Browse failed: ${err}`, 'error');
+  }
+}
+
+async function loadFiles(dir: string) {
+  setProcessing(true);
+  setStatus('Loading files...');
+  try {
+    if (state.tauriAvailable) {
+      const files: FileInfo[] = await invoke('list_files', { dir });
+      state.directory = dir;
+      state.files = files;
+      updateFileCount();
+      setStatus(`Loaded ${files.length} file(s) from ${dir}`, 'success');
+      updateButtons();
+    } else {
+      setStatus('Tauri not available. Run with `npm run tauri dev` for full functionality.', 'warning');
+    }
+  } catch (err) {
+    setStatus(`Failed to load files: ${err}`, 'error');
+    state.files = [];
+    updateFileCount();
+    updateButtons();
+  } finally {
+    setProcessing(false);
+  }
+}
+
+function updateFileCount() {
+  const el = document.getElementById('file-count') as HTMLDivElement;
+  if (el) {
+    el.textContent = state.files.length > 0
+      ? `${state.files.length} file(s) in ${state.directory}`
+      : '';
+  }
+}
+
+// ─── Rule Management ─────────────────────────────────────────────────────────
+
+function createRule(): MatchRule {
+  return {
+    id: generateId(),
+    name: `Rule ${state.rules.length + 1}`,
+    match_type: 'extension',
+    value: '',
+    target_dir: '',
+  };
+}
+
+function addRule() {
+  const rule = createRule();
+  state.rules.push(rule);
+  renderRules();
+  updateButtons();
+}
+
+function removeRule(id: string) {
+  state.rules = state.rules.filter(r => r.id !== id);
+  renderRules();
+  updateButtons();
+}
+
+function updateRule(id: string, field: 'name' | 'match_type' | 'value' | 'target_dir', value: string) {
+  const rule = state.rules.find(r => r.id === id);
+  if (rule) {
+    (rule as any)[field] = value;
+  }
+}
+
+function renderRules() {
+  if (state.rules.length === 0) {
+    rulesList.innerHTML = '';
+    noRules.style.display = 'block';
+    return;
+  }
+
+  noRules.style.display = 'none';
+  rulesList.innerHTML = state.rules.map(rule => `
+    <div class="rule-card" data-rule-id="${rule.id}">
+      <div>
+        <input type="text" value="${rule.name}" data-field="name" placeholder="Rule name" />
+      </div>
+      <div>
+        <select data-field="match_type">
+          <option value="extension" ${rule.match_type === 'extension' ? 'selected' : ''}>Extension</option>
+          <option value="name" ${rule.match_type === 'name' ? 'selected' : ''}>Name Pattern</option>
+          <option value="age" ${rule.match_type === 'age' ? 'selected' : ''}>Age</option>
+        </select>
+      </div>
+      <div>
+        <input type="text" value="${rule.value}" data-field="value" placeholder="${
+          rule.match_type === 'extension' ? 'pdf, jpg, txt' :
+          rule.match_type === 'name' ? '^invoice.*' : '30d'
+        }" />
+      </div>
+      <div>
+        <input type="text" value="${rule.target_dir}" data-field="target_dir" placeholder="/path/to/target" />
+      </div>
+      <div class="rule-actions">
+        <button class="btn btn-small btn-danger btn-icon" data-action="remove">✕</button>
+      </div>
+    </div>
+  `).join('');
+
+  // Attach event listeners
+  rulesList.querySelectorAll('.rule-card').forEach(card => {
+    const ruleId = card.getAttribute('data-rule-id')!;
+
+    card.querySelectorAll('input, select').forEach(el => {
+      el.addEventListener('input', (e) => {
+        const target = e.target as HTMLInputElement | HTMLSelectElement;
+        const field = target.getAttribute('data-field') as 'name' | 'match_type' | 'value' | 'target_dir';
+        updateRule(ruleId, field, target.value);
+        updateButtons();
+      });
+    });
+
+    card.querySelector('[data-action="remove"]')?.addEventListener('click', () => {
+      removeRule(ruleId);
+    });
+  });
+}
+
+// ─── Preview ─────────────────────────────────────────────────────────────────
+
+async function runPreview() {
+  if (state.files.length === 0 || state.rules.length === 0) {
+    setStatus('Add files and at least one rule before previewing.', 'warning');
+    return;
+  }
+
+  if (!state.tauriAvailable) {
+    setStatus('Tauri not available. Run with `npm run tauri dev` for preview.', 'warning');
+    return;
+  }
+
+  setProcessing(true);
+  setStatus('Running preview...');
+  try {
+    const summary: PreviewSummary = await invoke('preview_organize', {
+      files: state.files,
+      rules: state.rules,
+      base_dir: state.directory || undefined,
+    });
+    state.preview = summary;
+    renderPreview();
+    setStatus(
+      `Preview: ${summary.matched_files}/${summary.total_files} files matched, ${summary.conflicts} conflict(s)`,
+      summary.conflicts > 0 ? 'warning' : 'success'
+    );
+  } catch (err) {
+    setStatus(`Preview failed: ${err}`, 'error');
+  } finally {
+    setProcessing(false);
+  }
+}
+
+function renderPreview() {
+  if (!state.preview) {
+    noPreview.style.display = 'block';
+    previewGrid.innerHTML = '';
+    previewSummary.innerHTML = '';
+    return;
+  }
+
+  noPreview.style.display = 'none';
+
+  previewSummary.innerHTML = `
+    <span>${state.preview.total_files}</span> files ·
+    <span>${state.preview.matched_files}</span> matched ·
+    <span>${state.preview.unmatched_files}</span> unmatched ·
+    <span>${state.preview.conflicts}</span> conflict(s)
+  `;
+
+  if (state.preview.previews.length === 0) {
+    previewGrid.innerHTML = '<div class="empty-state">No files matched any rules.</div>';
+    return;
+  }
+
+  previewGrid.innerHTML = state.preview.previews.map(entry => `
+    <div class="preview-entry${entry.conflict ? ' conflict' : ''}">
+      <div class="preview-source" title="${entry.source_path}">
+        ${shortenPath(entry.source_path)}
+      </div>
+      <div class="preview-arrow">→</div>
+      <div>
+        <div class="preview-target" title="${entry.target_path}">
+          ${shortenPath(entry.target_path)}
+          ${entry.conflict ? '<span class="preview-conflict-badge">Conflict</span>' : ''}
+        </div>
+        <div class="preview-rule-tag">${entry.rule.name}</div>
+      </div>
+    </div>
+  `).join('');
+}
+
+// ─── Organize ────────────────────────────────────────────────────────────────
+
+async function runOrganize() {
+  if (state.files.length === 0 || state.rules.length === 0) {
+    setStatus('Add files and at least one rule before organizing.', 'warning');
+    return;
+  }
+
+  if (!state.tauriAvailable) {
+    setStatus('Tauri not available. Run with `npm run tauri dev` to organize.', 'warning');
+    return;
+  }
+
+  setProcessing(true);
+  progressFill.style.width = '10%';
+  setStatus('Organizing files...');
+
+  try {
+    const result: OrganizeResult = await invoke('organize_files', {
+      files: state.files,
+      rules: state.rules,
+      base_dir: state.directory || undefined,
+    });
+
+    progressFill.style.width = '80%';
+
+    // Refresh file list after organize
+    if (state.directory) {
+      const refreshed: FileInfo[] = await invoke('list_files', { dir: state.directory });
+      state.files = refreshed;
+      updateFileCount();
+    }
+
+    // Refresh transaction log
+    await refreshHistory();
+
+    progressFill.style.width = '100%';
+
+    setStatus(
+      `Organized: ${result.moved.length} moved, ${result.skipped.length} skipped, ${result.errors.length} errors`,
+      result.errors.length > 0 ? 'warning' : 'success'
+    );
+
+    // Clear preview after organize
+    state.preview = null;
+    renderPreview();
+    updateButtons();
+  } catch (err) {
+    setStatus(`Organize failed: ${err}`, 'error');
+  } finally {
+    setTimeout(() => setProcessing(false), 500);
+  }
+}
+
+// ─── Undo ────────────────────────────────────────────────────────────────────
+
+async function runUndo() {
+  if (!state.tauriAvailable) {
+    setStatus('Tauri not available. Run with `npm run tauri dev` to undo.', 'warning');
+    return;
+  }
+
+  setProcessing(true);
+  progressFill.style.width = '10%';
+  setStatus('Undoing last operation...');
+
+  try {
+    const result: UndoResult = await invoke('undo_all');
+
+    progressFill.style.width = '80%';
+
+    // Refresh file list after undo
+    if (state.directory) {
+      const refreshed: FileInfo[] = await invoke('list_files', { dir: state.directory });
+      state.files = refreshed;
+      updateFileCount();
+    }
+
+    // Refresh transaction log
+    await refreshHistory();
+
+    progressFill.style.width = '100%';
+
+    setStatus(
+      `Undo: ${result.success} succeeded, ${result.failed} failed`,
+      result.failed > 0 ? 'warning' : 'success'
+    );
+
+    // Clear preview after undo
+    state.preview = null;
+    renderPreview();
+    updateButtons();
+  } catch (err) {
+    setStatus(`Undo failed: ${err}`, 'error');
+  } finally {
+    setTimeout(() => setProcessing(false), 500);
+  }
+}
+
+// ─── Transaction History ─────────────────────────────────────────────────────
+
+async function refreshHistory() {
+  if (!state.tauriAvailable) return;
+  try {
+    const logState: TransactionLogState = await invoke('get_transaction_log');
+    state.history = logState.batches;
+    state.undoableCount = await invoke('get_undoable_count');
+    renderHistory();
+    updateButtons();
+  } catch {
+    // Silently fail if no Tauri context
+  }
+}
+
+function renderHistory() {
+  if (state.history.length === 0) {
+    noHistory.style.display = 'block';
+    historyList.innerHTML = '';
+    return;
+  }
+
+  noHistory.style.display = 'none';
+  historyList.innerHTML = state.history.map(batch => {
+    const totalEntries = batch.entries.length;
+    const undoneCount = batch.entries.filter(e => e.undone).length;
+    const status = batch.rolled_back ? 'Rolled Back' : batch.committed ? 'Committed' : 'Pending';
+    const statusColor = batch.rolled_back ? 'var(--danger)' : batch.committed ? 'var(--success)' : 'var(--warning)';
+
+    return `
+      <div class="history-entry">
+        <div class="history-batch-id">
+          Batch ${batch.batch_id.substring(0, 8)} · ${status} · ${totalEntries} entries · ${undoneCount} undone
+        </div>
+        <div class="history-details">
+          ${batch.entries.slice(0, 5).map(e => {
+            const ruleName = e.rule ? e.rule.name : '—';
+            return `<div>${shortenPath(e.source_path)} → ${shortenPath(e.target_path)} <span style="color:var(--accent)">${ruleName}</span></div>`;
+          }).join('')}
+          ${totalEntries > 5 ? `<div>... and ${totalEntries - 5} more</div>` : ''}
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function clearHistory() {
+  state.history = [];
+  state.undoableCount = 0;
+  renderHistory();
+  updateButtons();
+}
+
+// ─── Button States ───────────────────────────────────────────────────────────
+
+function updateButtons() {
+  const hasFiles = state.files.length > 0;
+  const hasRules = state.rules.length > 0;
+  const canPreview = hasFiles && hasRules;
+  const canOrganize = canPreview;
+  const canUndo = state.undoableCount > 0;
+
+  previewBtn.disabled = !canPreview || state.isProcessing;
+  organizeBtn.disabled = !canOrganize || state.isProcessing;
+  undoBtn.disabled = !canUndo || state.isProcessing;
+}
+
+// ─── Event Listeners ─────────────────────────────────────────────────────────
+
+directoryInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    browseDirectory();
+  }
+});
+
+browseBtn.addEventListener('click', browseDirectory);
+loadBtn.addEventListener('click', () => {
+  const dir = directoryInput.value.trim();
+  if (dir) loadFiles(dir);
+});
+
+addRuleBtn.addEventListener('click', addRule);
+
+previewBtn.addEventListener('click', runPreview);
+organizeBtn.addEventListener('click', runOrganize);
+undoBtn.addEventListener('click', runUndo);
+clearHistoryBtn.addEventListener('click', clearHistory);
+
+// ─── Initialize ──────────────────────────────────────────────────────────────
+
+async function init() {
+  renderRules();
+  renderPreview();
+  renderHistory();
+  updateButtons();
+
+  // Check Tauri availability
+  await checkTauri();
+
+  if (state.tauriAvailable) {
+    await refreshHistory();
+  }
+}
+
+init();

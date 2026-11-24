@@ -97,7 +97,13 @@ export class TransactionLogger {
    */
   recordMove(sourcePath: string, targetPath: string, rule?: MatchRule): string {
     // Find the most recent uncommitted batch
-    let batch = this.batches.findLast((b) => !b.committed && !b.rolledBack);
+    let batch: TransactionBatch | undefined;
+    for (let i = this.batches.length - 1; i >= 0; i--) {
+      if (!this.batches[i].committed && !this.batches[i].rolledBack) {
+        batch = this.batches[i];
+        break;
+      }
+    }
 
     if (!batch) {
       // Auto-create a new batch if none exists
@@ -140,7 +146,13 @@ export class TransactionLogger {
    * @returns The committed batch or null.
    */
   commit(): TransactionBatch | null {
-    const batch = this.batches.findLast((b) => !b.committed && !b.rolledBack);
+    let batch: TransactionBatch | undefined;
+    for (let i = this.batches.length - 1; i >= 0; i--) {
+      if (!this.batches[i].committed && !this.batches[i].rolledBack) {
+        batch = this.batches[i];
+        break;
+      }
+    }
     if (!batch) return null;
 
     batch.committed = true;
@@ -173,13 +185,24 @@ export class TransactionLogger {
   rollback(): TransactionBatch | null {
     // Prefer rolling back the most recent committed batch first,
     // then the most recent uncommitted batch.
-    let batch = this.batches.findLast((b) => b.committed && !b.rolledBack);
+    let batch: TransactionBatch | undefined;
+    for (let i = this.batches.length - 1; i >= 0; i--) {
+      if (this.batches[i].committed && !this.batches[i].rolledBack) {
+        batch = this.batches[i];
+        break;
+      }
+    }
     if (batch) {
       batch.rolledBack = true;
       return batch;
     }
 
-    batch = this.batches.findLast((b) => !b.committed && !b.rolledBack);
+    for (let i = this.batches.length - 1; i >= 0; i--) {
+      if (!this.batches[i].committed && !this.batches[i].rolledBack) {
+        batch = this.batches[i];
+        break;
+      }
+    }
     if (batch) {
       batch.rolledBack = true;
       return batch;
