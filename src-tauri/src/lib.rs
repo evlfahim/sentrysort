@@ -280,6 +280,77 @@ impl TransactionLogInner {
     }
 }
 
+// ─── Rule Config Persistence ─────────────────────────────────────────────────
+
+/// A rule config file structure (JSON).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleConfig {
+    pub version: u32,
+    pub rules: Vec<MatchRule>,
+}
+
+/// Shared state for the rule config file path and last-modified timestamp.
+pub type RuleConfigState = Mutex<RuleConfigStateInner>;
+
+/// Inner rule config state.
+pub struct RuleConfigStateInner {
+    pub config_path: String,
+    pub last_modified: Option<SystemTime>,
+}
+
+impl Default for RuleConfigStateInner {
+    fn default() -> Self {
+        Self {
+            config_path: String::new(),
+            last_modified: None,
+        }
+    }
+}
+
+/// Load rules from the JSON config file.
+fn load_rules_from_file(config_path: &str) -> Result<Vec<MatchRule>, String> {
+    let raw = fs::read_to_string(config_path).map_err(|e| format!("Failed to read config: {}", e))?;
+    let config: RuleConfig = serde_json::from_str(&raw)
+        .map_err(|e| format!("Failed to parse config JSON: {}", e))?;
+    if config.version == 0 {
+        return Err("Config file has invalid version (must be > 0)".to_string());
+    }
+    Ok(config.rules)
+}
+
+/// Save rules to the JSON config file.
+fn save_rules_to_file(config_path: &str, rules: &[MatchRule]) -> Result<(), String> {
+    let config = RuleConfig {
+        version: 1,
+        rules: rules.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&config)
+        .map_err(|e| format!("Failed to serialize config: {}", e))?;
+    // Create parent directories if needed
+    if let Some(parent) = Path::new(config_path).parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create config directory: {}", e))?;
+    }
+    fs::write(config_path, json)
+        .map_err(|e| format!("Failed to write config: {}", e))?;
+    Ok(())
+}
+
+/// Check if the config file has been modified since last load.
+fn config_file_modified(config_path: &str, last_modified: Option<SystemTime>) -> bool {
+    if let Ok(metadata) = fs::metadata(config_path) {
+        if let Ok(modified) = metadata.modified() {
+            match last_modified {
+                Some(prev) => modified > prev,
+                None => true,
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 /// Extract the file extension (without dot, lowercase) from a file path.
@@ -661,6 +732,56 @@ fn get_undoable_count(log: tauri::State<'_, TransactionLog>) -> usize {
     log.lock().unwrap().get_committed_entries().len()
 }
 
+// ─── Rule Persistence Commands ───────────────────────────────────────────────
+
+/// Load rules from the JSON config file.
+#[tauri::command]
+fn load_rules(config_path: String) -> Result<Vec<MatchRule>, String> {
+    info!("Loading rules from: {}", config_path);
+    let rules = load_rules_from_file(&config_path)?;
+    info!("Loaded {} rule(s)", rules.len());
+    Ok(rules)
+}
+
+/// Save rules to the JSON config file.
+#[tauri::command]
+fn save_rules(config_path: String, rules: Vec<MatchRule>) -> Result<(), String> {
+    info!("Saving {} rule(s) to: {}", rules.len(), config_path);
+    save_rules_to_file(&config_path, &rules)?;
+    info!("Rules saved successfully");
+    Ok(())
+}
+
+/// Check if the config file has changed and reload if so.
+/// Returns the new rule count, or an error if the file is invalid.
+#[tauri::command]
+fn reload_rules_if_changed(
+    config_path: String,
+    state: tauri::State<'_, RuleConfigState>,
+) -> Result<usize, String> {
+    let mut guard = state.lock().unwrap();
+    if !config_file_modified(&config_path, guard.last_modified) {
+        // No change — return current count from state
+        return Ok(0);
+    }
+    // File changed — reload
+    let rules = load_rules_from_file(&config_path)?;
+    guard.config_path = config_path.clone();
+    if let Ok(metadata) = fs::metadata(&config_path) {
+        if let Ok(modified) = metadata.modified() {
+            guard.last_modified = Some(modified);
+        }
+    }
+    info!("Hot-reloaded {} rule(s) from {}", rules.len(), config_path);
+    Ok(rules.len())
+}
+
+/// Get the current config file path from state.
+#[tauri::command]
+fn get_config_path(state: tauri::State<'_, RuleConfigState>) -> String {
+    state.lock().unwrap().config_path.clone()
+}
+
 // ─── Main ────────────────────────────────────────────────────────────────────
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -669,6 +790,7 @@ pub fn run() {
         .plugin(tauri_plugin_log::Builder::default().build())
         .setup(|app| {
             app.manage(TransactionLog::default());
+            app.manage(RuleConfigState::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -679,6 +801,10 @@ pub fn run() {
             undo_all,
             get_transaction_log,
             get_undoable_count,
+            load_rules,
+            save_rules,
+            reload_rules_if_changed,
+            get_config_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

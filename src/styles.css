@@ -318,6 +318,33 @@ body {
   gap: 4px;
 }
 
+/* ─── Config Row ─────────────────────────────────────── */
+
+.config-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+#config-path-input {
+  flex: 1;
+  min-width: 200px;
+  padding: 6px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: 0.82rem;
+  font-family: var(--font-mono);
+  outline: none;
+  transition: border-color 0.15s;
+}
+
+#config-path-input:focus {
+  border-color: var(--primary);
+}
+
 /* ─── Action Row ─────────────────────────────────────── */
 
 .action-row {

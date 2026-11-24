@@ -102,6 +102,8 @@ interface AppState {
   undoableCount: number;
   isProcessing: boolean;
   tauriAvailable: boolean;
+  configPath: string;
+  configDirty: boolean;
 }
 
 const state: AppState = {
@@ -113,6 +115,8 @@ const state: AppState = {
   undoableCount: 0,
   isProcessing: false,
   tauriAvailable: false,
+  configPath: 'config/rules.json',
+  configDirty: false,
 };
 
 // ─── DOM References ──────────────────────────────────────────────────────────
@@ -135,6 +139,14 @@ const noPreview = document.getElementById('no-preview') as HTMLDivElement;
 const historyList = document.getElementById('history-list') as HTMLDivElement;
 const noHistory = document.getElementById('no-history') as HTMLDivElement;
 const clearHistoryBtn = document.getElementById('clear-history-btn') as HTMLButtonElement;
+
+// ─── Config Panel DOM References ──────────────────────────────────────────────
+
+const configPathInput = document.getElementById('config-path-input') as HTMLInputElement;
+const loadConfigBtn = document.getElementById('load-config-btn') as HTMLButtonElement;
+const saveConfigBtn = document.getElementById('save-config-btn') as HTMLButtonElement;
+const reloadConfigBtn = document.getElementById('reload-config-btn') as HTMLButtonElement;
+const configStatus = document.getElementById('config-status') as HTMLDivElement;
 
 // ─── Utility Functions ───────────────────────────────────────────────────────
 
@@ -559,6 +571,83 @@ function updateButtons() {
   undoBtn.disabled = !canUndo || state.isProcessing;
 }
 
+// ─── Config Persistence ──────────────────────────────────────────────────────
+
+function setConfigStatus(message: string, type: '' | 'success' | 'error' | 'warning' = '') {
+  configStatus.textContent = message;
+  configStatus.className = 'status-bar' + (type ? ` ${type}` : '');
+}
+
+async function loadConfig() {
+  const configPath = configPathInput.value.trim() || state.configPath;
+  if (!state.tauriAvailable) {
+    setConfigStatus('Tauri not available. Run with `npm run tauri dev`.', 'warning');
+    return;
+  }
+  setProcessing(true);
+  try {
+    const rules: MatchRule[] = await invoke('load_rules', { config_path: configPath });
+    state.rules = rules;
+    state.configPath = configPath;
+    configPathInput.value = configPath;
+    state.configDirty = false;
+    renderRules();
+    updateButtons();
+    setConfigStatus(`Loaded ${rules.length} rule(s) from ${configPath}`, 'success');
+  } catch (err) {
+    setConfigStatus(`Failed to load config: ${err}`, 'error');
+  } finally {
+    setProcessing(false);
+  }
+}
+
+async function saveConfig() {
+  const configPath = configPathInput.value.trim() || state.configPath;
+  if (!state.tauriAvailable) {
+    setConfigStatus('Tauri not available. Run with `npm run tauri dev`.', 'warning');
+    return;
+  }
+  setProcessing(true);
+  try {
+    await invoke('save_rules', { config_path: configPath, rules: state.rules });
+    state.configPath = configPath;
+    state.configDirty = false;
+    setConfigStatus(`Saved ${state.rules.length} rule(s) to ${configPath}`, 'success');
+  } catch (err) {
+    setConfigStatus(`Failed to save config: ${err}`, 'error');
+  } finally {
+    setProcessing(false);
+  }
+}
+
+async function reloadConfig() {
+  const configPath = configPathInput.value.trim() || state.configPath;
+  if (!state.tauriAvailable) {
+    setConfigStatus('Tauri not available. Run with `npm run tauri dev`.', 'warning');
+    return;
+  }
+  setProcessing(true);
+  try {
+    const ruleCount: number = await invoke('reload_rules_if_changed', { config_path: configPath });
+    if (ruleCount > 0) {
+      const rules: MatchRule[] = await invoke('load_rules', { config_path: configPath });
+      state.rules = rules;
+      state.configPath = configPath;
+      configPathInput.value = configPath;
+      state.configDirty = false;
+      renderRules();
+      updateButtons();
+      setConfigStatus(`Hot-reloaded ${ruleCount} rule(s) from ${configPath}`, 'success');
+    } else {
+      setConfigStatus('Config file unchanged.', '');
+    }
+  } catch (err) {
+    setConfigStatus(`Failed to reload config: ${err}`, 'error');
+  } finally {
+    setProcessing(false);
+  }
+}
+
 // ─── Event Listeners ─────────────────────────────────────────────────────────
 
 directoryInput.addEventListener('keydown', (e) => {
@@ -579,6 +668,12 @@ previewBtn.addEventListener('click', runPreview);
 organizeBtn.addEventListener('click', runOrganize);
 undoBtn.addEventListener('click', runUndo);
 clearHistoryBtn.addEventListener('click', clearHistory);
+
+// ─── Config Event Listeners ──────────────────────────────────────────────────
+
+loadConfigBtn.addEventListener('click', loadConfig);
+saveConfigBtn.addEventListener('click', saveConfig);
+reloadConfigBtn.addEventListener('click', reloadConfig);
 
 // ─── Initialize ──────────────────────────────────────────────────────────────
 

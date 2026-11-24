@@ -35,6 +35,20 @@
           <div id="no-rules" class="empty-state">No rules defined. Add a rule to get started.</div>
         </section>
 
+        <!-- Config Panel -->
+        <section class="panel" id="config-panel">
+          <div class="panel-header">
+            <h2>💾 Config</h2>
+          </div>
+          <div class="config-row">
+            <input type="text" id="config-path-input" value="config/rules.json" placeholder="config/rules.json" />
+            <button id="load-config-btn" class="btn btn-small btn-secondary">Load</button>
+            <button id="save-config-btn" class="btn btn-small btn-accent">Save</button>
+            <button id="reload-config-btn" class="btn btn-small btn-secondary">Reload</button>
+          </div>
+          <div id="config-status" class="status-bar"></div>
+        </section>
+
         <!-- Actions -->
         <section class="panel" id="actions-panel">
           <div class="action-row">

@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "doc-images",
+      "name": "Document Images",
+      "match": {
+        "type": "extension",
+        "value": "pdf,jpg,jpeg,png,gif,webp,bmp"
+      },
+      "targetDir": "~/Documents/Images"
+    },
+    {
+      "id": "documents",
+      "name": "Documents",
+      "match": {
+        "type": "extension",
+        "value": "doc,docx,pdf,txt,rtf,odt,xlsx,csv,ppt,pptx"
+      },
+      "targetDir": "~/Documents/Documents"
+    },
+    {
+      "id": "audio",
+      "name": "Audio Files",
+      "match": {
+        "type": "extension",
+        "value": "mp3,wav,flac,aac,ogg,m4a"
+      },
+      "targetDir": "~/Documents/Audio"
+    },
+    {
+      "id": "videos",
+      "name": "Video Files",
+      "match": {
+        "type": "extension",
+        "value": "mp4,mkv,avi,mov,webm,m4v"
+      },
+      "targetDir": "~/Documents/Videos"
+    },
+    {
+      "id": "archives",
+      "name": "Archives",
+      "match": {
+        "type": "extension",
+        "value": "zip,tar,gz,rar,7z,bz2"
+      },
+      "targetDir": "~/Documents/Archives"
+    },
+    {
+      "id": "old-files",
+      "name": "Old Files (30+ days)",
+      "match": {
+        "type": "age",
+        "value": "30d"
+      },
+      "targetDir": "~/Documents/Archive"
+    },
+    {
+      "id": "invoices",
+      "name": "Invoice Files",
+      "match": {
+        "type": "name",
+        "value": "^(invoice|receipt|statement|bill)"
+      },
+      "targetDir": "~/Documents/Finance"
+    }
+  ]
+}
