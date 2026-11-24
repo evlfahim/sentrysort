@@ -6,6 +6,7 @@
   "scripts": {
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:integration": "vitest run src/integration.test.ts",
     "tauri": "tauri",
     "dev": "vite",
     "build": "tsc && vite build"
