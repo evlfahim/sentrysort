@@ -1,0 +1,685 @@
+//! SentrySort Tauri backend
+//!
+//! Provides Tauri commands for file organization:
+//! - Listing files in a directory
+//! - Getting file metadata (extension, name, age)
+//! - Previewing organize operations (dry-run)
+//! - Executing file moves with transaction logging
+//! - Undo support
+
+use log::{info, warn};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::SystemTime;
+use tauri::Manager;
+use uuid::Uuid;
+
+// ─── Data Types ───────────────────────────────────────────────────────────────
+
+/// Information about a file extracted from the filesystem.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileInfo {
+    pub path: String,
+    pub extension: String,
+    pub name: String,
+    pub age_in_days: i64,
+}
+
+/// A rule that matches files and determines where to move them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchRule {
+    pub id: String,
+    pub name: String,
+    pub match_type: MatchType,
+    pub value: String,
+    pub target_dir: String,
+}
+
+/// The type of match a rule performs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchType {
+    Extension,
+    Name,
+    Age,
+}
+
+/// Result of a file move operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveResult {
+    pub file: FileInfo,
+    pub target_path: String,
+}
+
+/// Result of a skipped file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkipResult {
+    pub file: FileInfo,
+    pub reason: String,
+}
+
+/// Result of an error during processing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorResult {
+    pub file: FileInfo,
+    pub error: String,
+}
+
+/// Full result of an organize operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrganizeResult {
+    pub moved: Vec<MoveResult>,
+    pub skipped: Vec<SkipResult>,
+    pub errors: Vec<ErrorResult>,
+}
+
+/// A single preview entry showing source → destination mapping.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewEntry {
+    pub source_path: String,
+    pub target_path: String,
+    pub rule: MatchRule,
+    pub conflict: bool,
+}
+
+/// Summary statistics for a preview run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewSummary {
+    pub total_files: usize,
+    pub matched_files: usize,
+    pub unmatched_files: usize,
+    pub conflicts: usize,
+    pub target_directories: Vec<String>,
+    pub previews: Vec<PreviewEntry>,
+}
+
+/// A single recorded move operation within a transaction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransactionEntry {
+    pub id: String,
+    pub source_path: String,
+    pub target_path: String,
+    pub rule: Option<MatchRule>,
+    pub timestamp: String,
+    pub undone: bool,
+}
+
+/// A batch of transactions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransactionBatch {
+    pub batch_id: String,
+    pub entries: Vec<TransactionEntry>,
+    pub committed: bool,
+    pub rolled_back: bool,
+}
+
+/// Full state of the transaction log.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransactionLogState {
+    pub batches: Vec<TransactionBatch>,
+    pub total_entries: usize,
+    pub committed_entries: usize,
+    pub rolled_back_entries: usize,
+}
+
+/// Result of a single undo operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoEntryResult {
+    pub entry: TransactionEntry,
+    pub success: bool,
+    pub error: Option<String>,
+}
+
+/// Summary of an undo operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoResult {
+    pub total: usize,
+    pub success: usize,
+    pub failed: usize,
+    pub results: Vec<UndoEntryResult>,
+    pub errors: Vec<String>,
+}
+
+/// Shared state for the transaction log, wrapped in a Mutex for async safety.
+pub type TransactionLog = Mutex<TransactionLogInner>;
+
+/// Inner transaction log data.
+pub struct TransactionLogInner {
+    pub batches: Vec<TransactionBatch>,
+}
+
+impl Default for TransactionLogInner {
+    fn default() -> Self {
+        Self {
+            batches: Vec::new(),
+        }
+    }
+}
+
+impl TransactionLogInner {
+    fn start_batch(&mut self) -> String {
+        let batch_id = Uuid::new_v4().to_string();
+        self.batches.push(TransactionBatch {
+            batch_id: batch_id.clone(),
+            entries: Vec::new(),
+            committed: false,
+            rolled_back: false,
+        });
+        batch_id
+    }
+
+    fn record_move(
+        &mut self,
+        source_path: &str,
+        target_path: &str,
+        rule: Option<MatchRule>,
+    ) -> String {
+        // Find the most recent uncommitted batch
+        let batch_idx = self
+            .batches
+            .iter()
+            .rev()
+            .position(|b| !b.committed && !b.rolled_back)
+            .map(|i| self.batches.len() - 1 - i);
+
+        let batch_idx = match batch_idx {
+            Some(idx) => idx,
+            None => {
+                let batch_id = Uuid::new_v4().to_string();
+                self.batches.push(TransactionBatch {
+                    batch_id: batch_id.clone(),
+                    entries: Vec::new(),
+                    committed: false,
+                    rolled_back: false,
+                });
+                self.batches.len() - 1
+            }
+        };
+
+        let entry_id = Uuid::new_v4().to_string();
+        let timestamp = chrono::Utc::now().to_rfc3339();
+
+        let entry = TransactionEntry {
+            id: entry_id.clone(),
+            source_path: source_path.to_string(),
+            target_path: target_path.to_string(),
+            rule,
+            timestamp,
+            undone: false,
+        };
+
+        self.batches[batch_idx].entries.push(entry);
+        entry_id
+    }
+
+    fn commit(&mut self) -> Option<TransactionBatch> {
+        let batch = self
+            .batches
+            .iter_mut()
+            .rev()
+            .find(|b| !b.committed && !b.rolled_back);
+
+        if let Some(batch) = batch {
+            batch.committed = true;
+            Some(batch.clone())
+        } else {
+            None
+        }
+    }
+
+    fn get_committed_entries(&self) -> Vec<&TransactionEntry> {
+        let mut entries = Vec::new();
+        for batch in &self.batches {
+            if batch.committed && !batch.rolled_back {
+                for entry in &batch.entries {
+                    if !entry.undone {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+        entries
+    }
+
+    fn mark_entry_undone(&mut self, entry_id: &str) -> bool {
+        for batch in &mut self.batches {
+            for entry in &mut batch.entries {
+                if entry.id == entry_id {
+                    entry.undone = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn get_state(&self) -> TransactionLogState {
+        let mut total_entries = 0;
+        let mut committed_entries = 0;
+        let mut rolled_back_entries = 0;
+
+        for batch in &self.batches {
+            total_entries += batch.entries.len();
+            if batch.committed && !batch.rolled_back {
+                committed_entries += batch.entries.len();
+            }
+            if batch.rolled_back {
+                rolled_back_entries += batch.entries.len();
+            }
+        }
+
+        TransactionLogState {
+            batches: self.batches.clone(),
+            total_entries,
+            committed_entries,
+            rolled_back_entries,
+        }
+    }
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+/// Extract the file extension (without dot, lowercase) from a file path.
+fn get_extension(path: &str) -> String {
+    if let Some(ext) = Path::new(path).extension() {
+        ext.to_string_lossy().to_lowercase()
+    } else {
+        String::new()
+    }
+}
+
+/// Extract the file name (with extension) from a file path.
+fn get_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// Calculate the age of a file in days based on its modification time.
+fn get_age_in_days(path: &str) -> i64 {
+    let file_path = Path::new(path);
+    if !file_path.exists() {
+        return -1;
+    }
+
+    match file_path.metadata() {
+        Ok(metadata) => {
+            if let Ok(modified) = metadata.modified() {
+                let now = SystemTime::now();
+                let duration = now.duration_since(modified).unwrap_or_default();
+                let days = duration.as_secs() / (24 * 60 * 60);
+                days as i64
+            } else {
+                -1
+            }
+        }
+        Err(_) => -1,
+    }
+}
+
+/// Build a FileInfo from a file path.
+fn build_file_info(path: &str) -> Option<FileInfo> {
+    let file_path = Path::new(path);
+    if !file_path.exists() {
+        return None;
+    }
+
+    let absolute_path = file_path
+        .canonicalize()
+        .unwrap_or_else(|_| file_path.to_path_buf());
+
+    Some(FileInfo {
+        path: absolute_path.to_string_lossy().to_string(),
+        extension: get_extension(path),
+        name: get_name(path),
+        age_in_days: get_age_in_days(path),
+    })
+}
+
+/// List all files in a directory (non-recursive).
+pub fn list_files_in_directory(dir: &str) -> Result<Vec<FileInfo>, String> {
+    let dir_path = Path::new(dir);
+    if !dir_path.exists() || !dir_path.is_dir() {
+        return Err(format!("Directory does not exist: {}", dir));
+    }
+
+    let mut files = Vec::new();
+    let entries = fs::read_dir(dir_path).map_err(|e| format!("Failed to read directory: {}", e))?;
+
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                if let Ok(metadata) = entry.metadata() {
+                    if metadata.is_file() {
+                        if let Some(info) = build_file_info(&entry.path().to_string_lossy()) {
+                            files.push(info);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Failed to read directory entry: {}", e);
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+/// Parse an age threshold string like "30d", "2w", "3m", "1y" into days.
+fn parse_age_threshold(value: &str) -> i64 {
+    let value = value.trim();
+    if let Some(last_char) = value.chars().last() {
+        let num_part: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(days) = num_part.parse::<i64>() {
+            return match last_char {
+                'd' => days,
+                'w' => days * 7,
+                'm' => days * 30,
+                'y' => days * 365,
+                _ => days,
+            };
+        }
+    }
+    value.parse::<i64>().unwrap_or(0)
+}
+
+/// Check if a file matches a single rule.
+fn match_file(file: &FileInfo, rule: &MatchRule) -> bool {
+    match rule.match_type {
+        MatchType::Extension => file.extension == rule.value,
+        MatchType::Name => {
+            if let Ok(regex) = regex::Regex::new(&rule.value) {
+                regex.is_match(&file.name)
+            } else {
+                false
+            }
+        }
+        MatchType::Age => {
+            let threshold = parse_age_threshold(&rule.value);
+            file.age_in_days >= threshold
+        }
+    }
+}
+
+/// Find the first matching rule for a file.
+fn find_matching_rule<'a>(file: &'a FileInfo, rules: &'a [MatchRule]) -> Option<&'a MatchRule> {
+    rules.iter().find(|rule| match_file(file, rule))
+}
+
+/// Resolve a path to an absolute path.
+fn resolve_path(path: &str) -> String {
+    Path::new(path)
+        .canonicalize()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+/// Get the directory part of a path.
+#[allow(dead_code)]
+fn get_directory(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+// ─── Tauri Commands ─────────────────────────────────────────────────────────
+
+/// List files in a directory with metadata.
+#[tauri::command]
+fn list_files(dir: String) -> Result<Vec<FileInfo>, String> {
+    list_files_in_directory(&dir)
+}
+
+/// Get metadata for a single file.
+#[tauri::command]
+fn get_file_metadata(path: String) -> Result<Option<FileInfo>, String> {
+    Ok(build_file_info(&path))
+}
+
+/// Preview an organize operation without moving any files.
+#[tauri::command]
+fn preview_organize(
+    files: Vec<FileInfo>,
+    rules: Vec<MatchRule>,
+    base_dir: Option<String>,
+) -> Result<PreviewSummary, String> {
+    let mut previews: Vec<PreviewEntry> = Vec::new();
+    let mut matched_count = 0;
+    let mut unmatched_count = 0;
+    let mut target_dirs = std::collections::HashSet::new();
+
+    // Phase 1: calculate all target paths
+    for file in &files {
+        let source_path = if let Some(ref base) = base_dir {
+            format!("{}/{}", base, file.path)
+        } else {
+            file.path.clone()
+        };
+        let source_path = resolve_path(&source_path);
+
+        if let Some(rule) = find_matching_rule(file, &rules) {
+            matched_count += 1;
+            let target_path = format!("{}/{}", rule.target_dir, file.name);
+            target_dirs.insert(rule.target_dir.clone());
+            previews.push(PreviewEntry {
+                source_path,
+                target_path,
+                rule: rule.clone(),
+                conflict: false,
+            });
+        } else {
+            unmatched_count += 1;
+        }
+    }
+
+    // Phase 2: detect conflicts
+    let mut target_path_count: HashMap<String, usize> = HashMap::new();
+    for entry in &previews {
+        *target_path_count
+            .entry(entry.target_path.clone())
+            .or_insert(0) += 1;
+    }
+
+    let mut conflict_count = 0;
+    for entry in &mut previews {
+        let count = target_path_count.get(&entry.target_path).copied().unwrap_or(0);
+        if count > 1 {
+            entry.conflict = true;
+            conflict_count += 1;
+        }
+    }
+
+    let mut target_directories: Vec<String> = target_dirs.into_iter().collect();
+    target_directories.sort();
+
+    Ok(PreviewSummary {
+        total_files: files.len(),
+        matched_files: matched_count,
+        unmatched_files: unmatched_count,
+        conflicts: conflict_count,
+        target_directories,
+        previews,
+    })
+}
+
+/// Execute an organize operation, moving files according to rules.
+#[tauri::command]
+async fn organize_files(
+    files: Vec<FileInfo>,
+    rules: Vec<MatchRule>,
+    base_dir: Option<String>,
+    log: tauri::State<'_, TransactionLog>,
+) -> Result<OrganizeResult, String> {
+    let mut moved: Vec<MoveResult> = Vec::new();
+    let mut skipped: Vec<SkipResult> = Vec::new();
+    let mut errors: Vec<ErrorResult> = Vec::new();
+
+    // Start a transaction batch
+    let mut log_guard = log.lock().unwrap();
+    let batch_id = log_guard.start_batch();
+    info!("Starting organize batch: {}", batch_id);
+
+    for file in &files {
+        let source_path = if let Some(ref base) = base_dir {
+            format!("{}/{}", base, file.path)
+        } else {
+            file.path.clone()
+        };
+
+        if let Some(rule) = find_matching_rule(file, &rules) {
+            let target_path = format!("{}/{}", rule.target_dir, file.name);
+
+            // Create target directory if it doesn't exist
+            let target_dir = Path::new(&target_path).parent().unwrap_or(Path::new(""));
+            if let Err(e) = fs::create_dir_all(target_dir) {
+                errors.push(ErrorResult {
+                    file: file.clone(),
+                    error: format!("Failed to create target directory: {}", e),
+                });
+                continue;
+            }
+
+            // Move the file
+            match fs::rename(&source_path, &target_path) {
+                Ok(_) => {
+                    info!("Moved {} -> {}", source_path, target_path);
+                    moved.push(MoveResult {
+                        file: file.clone(),
+                        target_path: target_path.clone(),
+                    });
+                    log_guard.record_move(&source_path, &target_path, Some(rule.clone()));
+                }
+                Err(e) => {
+                    warn!("Failed to move {} -> {}: {}", source_path, target_path, e);
+                    errors.push(ErrorResult {
+                        file: file.clone(),
+                        error: e.to_string(),
+                    });
+                }
+            }
+        } else {
+            skipped.push(SkipResult {
+                file: file.clone(),
+                reason: "No matching rule".to_string(),
+            });
+        }
+    }
+
+    // Commit the batch
+    if let Some(_batch) = log_guard.commit() {
+        info!("Committed organize batch: {}", batch_id);
+    }
+
+    drop(log_guard);
+
+    Ok(OrganizeResult {
+        moved,
+        skipped,
+        errors,
+    })
+}
+
+#[tauri::command]
+async fn undo_all(log: tauri::State<'_, TransactionLog>) -> Result<UndoResult, String> {
+    // First, collect the entries we need to undo (immutable borrow)
+    let entries_to_undo: Vec<TransactionEntry> = {
+        let log_guard = log.lock().unwrap();
+        log_guard
+            .get_committed_entries()
+            .iter()
+            .map(|e| (*e).clone())
+            .collect()
+    };
+    // log_guard is dropped here, so the immutable borrow is released
+
+    let reversed: Vec<TransactionEntry> = entries_to_undo.into_iter().rev().collect();
+    let total = reversed.len();
+
+    let mut results: Vec<UndoEntryResult> = Vec::new();
+    let mut success_count = 0;
+    let mut failed_count = 0;
+    let mut errors: Vec<String> = Vec::new();
+
+    for entry in &reversed {
+        match fs::rename(&entry.target_path, &entry.source_path) {
+            Ok(_) => {
+                results.push(UndoEntryResult {
+                    entry: entry.clone(),
+                    success: true,
+                    error: None,
+                });
+                success_count += 1;
+            }
+            Err(e) => {
+                warn!("Failed to undo {}: {}", entry.source_path, e);
+                results.push(UndoEntryResult {
+                    entry: entry.clone(),
+                    success: false,
+                    error: Some(e.to_string()),
+                });
+                failed_count += 1;
+                errors.push(format!(
+                    "Failed to undo {} → {}: {}",
+                    entry.source_path, entry.target_path, e
+                ));
+            }
+        }
+    }
+
+    // Now mark entries as undone (mutable borrow)
+    {
+        let mut log_guard = log.lock().unwrap();
+        for entry in &reversed {
+            log_guard.mark_entry_undone(&entry.id);
+        }
+    }
+
+    Ok(UndoResult {
+        total,
+        success: success_count,
+        failed: failed_count,
+        results,
+        errors,
+    })
+}
+
+/// Get the current transaction log state.
+#[tauri::command]
+fn get_transaction_log(log: tauri::State<'_, TransactionLog>) -> TransactionLogState {
+    log.lock().unwrap().get_state()
+}
+
+/// Get the number of undoable entries.
+#[tauri::command]
+fn get_undoable_count(log: tauri::State<'_, TransactionLog>) -> usize {
+    log.lock().unwrap().get_committed_entries().len()
+}
+
+// ─── Main ────────────────────────────────────────────────────────────────────
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_log::Builder::default().build())
+        .setup(|app| {
+            app.manage(TransactionLog::default());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_files,
+            get_file_metadata,
+            preview_organize,
+            organize_files,
+            undo_all,
+            get_transaction_log,
+            get_undoable_count,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

@@ -32,7 +32,7 @@ Core logic is isolated in a pure TypeScript package exposing `organize(files, ru
 - [x] 4. Create a dry-run preview module that calculates target paths without moving files, then verify with `npm test -- src/preview.test.ts`
 - [x] 5. Implement a transaction logger that records every file move operation, then verify with `npm test -- src/transactions.test.ts`
 - [x] 6. Build the undo manager that reverses logged transactions in exact reverse order, then verify with `npm test -- src/undo.test.ts`
-- [ ] 7. Connect the core logic to Tauri backend commands, then verify compilation with `cargo build --release`
+- [x] 7. Connect the core logic to Tauri backend commands, then verify compilation with `cargo build --release`
 - [ ] 8. Develop the Vite frontend with a rule configuration panel and live preview grid, then verify with `npm run dev`
 - [ ] 9. Wire frontend actions to Tauri commands for preview and execution, then verify with `npm run tauri dev`
 - [ ] 10. Add JSON-based rule persistence and hot-reload on config changes, then verify with `cat config/rules.json`

@@ -1,0 +1,29 @@
+[package]
+name = "sentrysort"
+version = "0.1.0"
+description = "SentrySort - A local, rule-driven desktop organizer"
+authors = ["you"]
+license = ""
+repository = ""
+edition = "2021"
+rust-version = "1.75"
+
+[lib]
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2" }
+tauri-plugin-log = "2"
+log = "0.4"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+walkdir = "2"
+filetime = "0.2"
+regex = "1"
