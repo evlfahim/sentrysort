@@ -6,6 +6,7 @@
 //! - Previewing organize operations (dry-run)
 //! - Executing file moves with transaction logging
 //! - Undo support
+//! - Batch processing with progress events
 
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::SystemTime;
+use tauri::Emitter;
 use tauri::Manager;
 use uuid::Uuid;
 
@@ -499,6 +501,35 @@ fn get_directory(path: &str) -> String {
         .unwrap_or_default()
 }
 
+// ─── Progress Event Types ────────────────────────────────────────────────────
+
+/// Progress event emitted during batch processing.
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchProgress {
+    pub batch_id: String,
+    pub current: usize,
+    pub total: usize,
+    pub status: BatchProgressStatus,
+}
+
+/// Status of a batch processing step.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "data")]
+pub enum BatchProgressStatus {
+    /// Processing a single file (moving or skipping).
+    Processing { file_name: String, file_index: usize },
+    /// A file was moved successfully.
+    Moved { file_name: String, target: String },
+    /// A file was skipped.
+    Skipped { file_name: String, reason: String },
+    /// An error occurred processing a file.
+    Error { file_name: String, error: String },
+    /// A batch of files was completed.
+    BatchComplete { batch_index: usize, batch_size: usize, moved: usize, skipped: usize, errors: usize },
+    /// All processing is complete.
+    Complete { total_moved: usize, total_skipped: usize, total_errors: usize },
+}
+
 // ─── Tauri Commands ─────────────────────────────────────────────────────────
 
 /// List files in a directory with metadata.
@@ -580,66 +611,136 @@ fn preview_organize(
 }
 
 /// Execute an organize operation, moving files according to rules.
+/// Processes files in batches with progress events emitted via Tauri events.
 #[tauri::command]
 async fn organize_files(
     files: Vec<FileInfo>,
     rules: Vec<MatchRule>,
     base_dir: Option<String>,
     log: tauri::State<'_, TransactionLog>,
+    app: tauri::AppHandle,
 ) -> Result<OrganizeResult, String> {
     let mut moved: Vec<MoveResult> = Vec::new();
     let mut skipped: Vec<SkipResult> = Vec::new();
     let mut errors: Vec<ErrorResult> = Vec::new();
 
+    let total = files.len();
+    if total == 0 {
+        return Ok(OrganizeResult {
+            moved: Vec::new(),
+            skipped: Vec::new(),
+            errors: Vec::new(),
+        });
+    }
+
     // Start a transaction batch
     let mut log_guard = log.lock().unwrap();
     let batch_id = log_guard.start_batch();
-    info!("Starting organize batch: {}", batch_id);
+    info!("Starting organize batch: {} with {} files", batch_id, total);
 
-    for file in &files {
-        let source_path = if let Some(ref base) = base_dir {
-            format!("{}/{}", base, file.path)
-        } else {
-            file.path.clone()
-        };
+    // Emit batch start progress
+    emit_progress(&app, &batch_id, total, 0, BatchProgressStatus::Processing {
+        file_name: format!("{} files to process", total),
+        file_index: 0,
+    })?;
 
-        if let Some(rule) = find_matching_rule(file, &rules) {
-            let target_path = format!("{}/{}", rule.target_dir, file.name);
+    // Process files in batches of 50
+    let batch_size = 50;
 
-            // Create target directory if it doesn't exist
-            let target_dir = Path::new(&target_path).parent().unwrap_or(Path::new(""));
-            if let Err(e) = fs::create_dir_all(target_dir) {
-                errors.push(ErrorResult {
-                    file: file.clone(),
-                    error: format!("Failed to create target directory: {}", e),
-                });
-                continue;
-            }
+    for batch_start in (0..total).step_by(batch_size) {
+        let batch_end = std::cmp::min(batch_start + batch_size, total);
+        let batch_files: Vec<&FileInfo> = files[batch_start..batch_end].iter().collect();
 
-            // Move the file
-            match fs::rename(&source_path, &target_path) {
-                Ok(_) => {
-                    info!("Moved {} -> {}", source_path, target_path);
-                    moved.push(MoveResult {
-                        file: file.clone(),
-                        target_path: target_path.clone(),
-                    });
-                    log_guard.record_move(&source_path, &target_path, Some(rule.clone()));
-                }
-                Err(e) => {
-                    warn!("Failed to move {} -> {}: {}", source_path, target_path, e);
+        let mut batch_moved = 0usize;
+        let mut batch_skipped = 0usize;
+        let mut batch_errors = 0usize;
+
+        for (batch_local_idx, file) in batch_files.iter().enumerate() {
+            let file_index = batch_start + batch_local_idx;
+            let source_path = if let Some(ref base) = base_dir {
+                format!("{}/{}", base, file.path)
+            } else {
+                file.path.clone()
+            };
+
+            // Emit processing progress
+            emit_progress(&app, &batch_id, total, file_index, BatchProgressStatus::Processing {
+                file_name: file.name.clone(),
+                file_index: file_index,
+            })?;
+
+            if let Some(rule) = find_matching_rule(file, &rules) {
+                let target_path = format!("{}/{}", rule.target_dir, file.name);
+
+                // Create target directory if it doesn't exist
+                let target_dir = Path::new(&target_path).parent().unwrap_or(Path::new(""));
+                if let Err(e) = fs::create_dir_all(target_dir) {
+                    let err_msg = format!("Failed to create target directory: {}", e);
+                    warn!("Error creating dir for {}: {}", source_path, err_msg);
                     errors.push(ErrorResult {
-                        file: file.clone(),
-                        error: e.to_string(),
+                        file: (*file).clone(),
+                        error: err_msg.clone(),
                     });
+                    batch_errors += 1;
+                    emit_progress(&app, &batch_id, total, file_index, BatchProgressStatus::Error {
+                        file_name: file.name.clone(),
+                        error: err_msg,
+                    })?;
+                    continue;
                 }
+
+                // Move the file
+                match fs::rename(&source_path, &target_path) {
+                    Ok(_) => {
+                        info!("Moved {} -> {}", source_path, target_path);
+                        moved.push(MoveResult {
+                            file: (*file).clone(),
+                            target_path: target_path.clone(),
+                        });
+                        log_guard.record_move(&source_path, &target_path, Some(rule.clone()));
+                        batch_moved += 1;
+                        emit_progress(&app, &batch_id, total, file_index, BatchProgressStatus::Moved {
+                            file_name: file.name.clone(),
+                            target: target_path,
+                        })?;
+                    }
+                    Err(e) => {
+                        let err_msg = e.to_string();
+                        warn!("Failed to move {} -> {}: {}", source_path, target_path, err_msg);
+                        errors.push(ErrorResult {
+                            file: (*file).clone(),
+                            error: err_msg.clone(),
+                        });
+                        batch_errors += 1;
+                        emit_progress(&app, &batch_id, total, file_index, BatchProgressStatus::Error {
+                            file_name: file.name.clone(),
+                            error: err_msg,
+                        })?;
+                    }
+                }
+            } else {
+                skipped.push(SkipResult {
+                    file: (*file).clone(),
+                    reason: "No matching rule".to_string(),
+                });
+                batch_skipped += 1;
+                emit_progress(&app, &batch_id, total, file_index, BatchProgressStatus::Skipped {
+                    file_name: file.name.clone(),
+                    reason: "No matching rule".to_string(),
+                })?;
             }
-        } else {
-            skipped.push(SkipResult {
-                file: file.clone(),
-                reason: "No matching rule".to_string(),
-            });
+
+            // Advance to next file
         }
+
+        // Emit batch complete
+        emit_progress(&app, &batch_id, total, batch_end, BatchProgressStatus::BatchComplete {
+            batch_index: batch_start / batch_size,
+            batch_size: batch_end - batch_start,
+            moved: batch_moved,
+            skipped: batch_skipped,
+            errors: batch_errors,
+        })?;
     }
 
     // Commit the batch
@@ -649,11 +750,31 @@ async fn organize_files(
 
     drop(log_guard);
 
+    // Emit final complete
+    emit_progress(&app, &batch_id, total, total, BatchProgressStatus::Complete {
+        total_moved: moved.len(),
+        total_skipped: skipped.len(),
+        total_errors: errors.len(),
+    })?;
+
     Ok(OrganizeResult {
         moved,
         skipped,
         errors,
     })
+}
+
+/// Emit a batch progress event to the frontend.
+fn emit_progress(app: &tauri::AppHandle, batch_id: &str, total: usize, current: usize, status: BatchProgressStatus) -> Result<(), String> {
+    let event = BatchProgress {
+        batch_id: batch_id.to_string(),
+        current,
+        total,
+        status,
+    };
+    let json = serde_json::to_string(&event).map_err(|e| format!("Failed to serialize progress: {}", e))?;
+    app.emit("batch-progress", json).map_err(|e| format!("Failed to emit progress event: {}", e))?;
+    Ok(())
 }
 
 #[tauri::command]

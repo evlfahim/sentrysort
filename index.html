@@ -59,7 +59,20 @@
           <div id="progress-bar" class="progress-bar hidden">
             <div id="progress-fill" class="progress-fill"></div>
           </div>
+          <div id="progress-text" class="progress-text"></div>
           <div id="action-status" class="status-bar"></div>
+        </section>
+
+        <!-- Error Panel -->
+        <section class="panel" id="error-panel" style="display: none;">
+          <div class="panel-header">
+            <h2>⚠️ Errors <span id="error-count" class="error-count"></span></h2>
+            <div>
+              <button id="toggle-errors-btn" class="btn btn-small btn-secondary">Hide Errors</button>
+              <button id="clear-errors-btn" class="btn btn-small btn-danger">Clear</button>
+            </div>
+          </div>
+          <div id="error-list" class="error-list"></div>
         </section>
 
         <!-- Preview Grid -->

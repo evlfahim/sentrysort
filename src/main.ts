@@ -91,6 +91,45 @@ interface UndoResult {
   errors: string[];
 }
 
+// ─── Progress Event Types ───────────────────────────────────────────────────
+
+interface BatchProgressEvent {
+  batch_id: string;
+  current: number;
+  total: number;
+  status: ProcessingStatus | MovedStatus | SkippedStatus | ErrorStatus | BatchCompleteStatus | CompleteStatus;
+}
+
+interface ProcessingStatus {
+  type: 'Processing';
+  data: { file_name: string; file_index: number };
+}
+
+interface MovedStatus {
+  type: 'Moved';
+  data: { file_name: string; target: string };
+}
+
+interface SkippedStatus {
+  type: 'Skipped';
+  data: { file_name: string; reason: string };
+}
+
+interface ErrorStatus {
+  type: 'Error';
+  data: { file_name: string; error: string };
+}
+
+interface BatchCompleteStatus {
+  type: 'BatchComplete';
+  data: { batch_index: number; batch_size: number; moved: number; skipped: number; errors: number };
+}
+
+interface CompleteStatus {
+  type: 'Complete';
+  data: { total_moved: number; total_skipped: number; total_errors: number };
+}
+
 // ─── Application State ───────────────────────────────────────────────────────
 
 interface AppState {
@@ -104,6 +143,20 @@ interface AppState {
   tauriAvailable: boolean;
   configPath: string;
   configDirty: boolean;
+  // Batch processing state
+  currentBatchId: string | null;
+  currentFileIndex: number;
+  currentTotal: number;
+  currentFileName: string;
+  progressPercent: number;
+  // Error tracking
+  errors: ErrorEntry[];
+  errorsExpanded: boolean;
+}
+
+interface ErrorEntry {
+  fileName: string;
+  message: string;
 }
 
 const state: AppState = {
@@ -117,6 +170,13 @@ const state: AppState = {
   tauriAvailable: false,
   configPath: 'config/rules.json',
   configDirty: false,
+  currentBatchId: null,
+  currentFileIndex: 0,
+  currentTotal: 0,
+  currentFileName: '',
+  progressPercent: 0,
+  errors: [],
+  errorsExpanded: false,
 };
 
 // ─── DOM References ──────────────────────────────────────────────────────────
@@ -132,6 +192,7 @@ const organizeBtn = document.getElementById('organize-btn') as HTMLButtonElement
 const undoBtn = document.getElementById('undo-btn') as HTMLButtonElement;
 const progressBar = document.getElementById('progress-bar') as HTMLDivElement;
 const progressFill = document.getElementById('progress-fill') as HTMLDivElement;
+const progressText = document.getElementById('progress-text') as HTMLDivElement;
 const actionStatus = document.getElementById('action-status') as HTMLDivElement;
 const previewGrid = document.getElementById('preview-grid') as HTMLDivElement;
 const previewSummary = document.getElementById('preview-summary') as HTMLDivElement;
@@ -147,6 +208,14 @@ const loadConfigBtn = document.getElementById('load-config-btn') as HTMLButtonEl
 const saveConfigBtn = document.getElementById('save-config-btn') as HTMLButtonElement;
 const reloadConfigBtn = document.getElementById('reload-config-btn') as HTMLButtonElement;
 const configStatus = document.getElementById('config-status') as HTMLDivElement;
+
+// ─── Error Panel DOM References ──────────────────────────────────────────────
+
+const errorPanel = document.getElementById('error-panel') as HTMLDivElement;
+const errorList = document.getElementById('error-list') as HTMLDivElement;
+const errorCount = document.getElementById('error-count') as HTMLSpanElement;
+const clearErrorsBtn = document.getElementById('clear-errors-btn') as HTMLButtonElement;
+const toggleErrorsBtn = document.getElementById('toggle-errors-btn') as HTMLButtonElement;
 
 // ─── Utility Functions ───────────────────────────────────────────────────────
 
@@ -174,12 +243,46 @@ function setProcessing(processing: boolean) {
   } else {
     progressBar.classList.add('hidden');
     progressFill.style.width = '0%';
+    progressText.textContent = '';
   }
 }
 
 function setStatus(message: string, type: '' | 'success' | 'error' | 'warning' = '') {
   actionStatus.textContent = message;
   actionStatus.className = 'status-bar' + (type ? ` ${type}` : '');
+}
+
+// ─── Progress Helpers ────────────────────────────────────────────────────────
+
+function updateProgress(percent: number, fileName: string, index: number, total: number) {
+  state.progressPercent = Math.round(percent);
+  state.currentFileIndex = index;
+  state.currentTotal = total;
+  state.currentFileName = fileName;
+
+  progressFill.style.width = `${percent}%`;
+  progressText.textContent = `${fileName} (${index + 1}/${total})`;
+}
+
+function addErrorEntry(fileName: string, message: string) {
+  state.errors.push({ fileName, message });
+  renderErrors();
+}
+
+function clearErrors() {
+  state.errors = [];
+  state.errorsExpanded = false;
+  renderErrors();
+}
+
+function toggleErrors() {
+  state.errorsExpanded = !state.errorsExpanded;
+  if (toggleErrorsBtn) {
+    toggleErrorsBtn.textContent = state.errorsExpanded ? 'Hide Errors' : 'Show Errors';
+  }
+  if (errorPanel) {
+    errorPanel.style.display = state.errorsExpanded ? 'block' : 'none';
+  }
 }
 
 // ─── Tauri Availability Check ────────────────────────────────────────────────
@@ -418,9 +521,19 @@ async function runOrganize() {
     return;
   }
 
+  // Reset state for new batch
+  state.errors = [];
+  state.errorsExpanded = false;
+  state.currentBatchId = null;
+  state.currentFileIndex = 0;
+  state.currentTotal = state.files.length;
+  state.progressPercent = 0;
+
   setProcessing(true);
-  progressFill.style.width = '10%';
-  setStatus('Organizing files...');
+  progressBar.classList.remove('hidden');
+  progressFill.style.width = '0%';
+  progressText.textContent = '';
+  setStatus(`Organizing ${state.files.length} file(s)...`);
 
   try {
     const result: OrganizeResult = await invoke('organize_files', {
@@ -428,8 +541,6 @@ async function runOrganize() {
       rules: state.rules,
       base_dir: state.directory || undefined,
     });
-
-    progressFill.style.width = '80%';
 
     // Refresh file list after organize
     if (state.directory) {
@@ -443,10 +554,13 @@ async function runOrganize() {
 
     progressFill.style.width = '100%';
 
-    setStatus(
-      `Organized: ${result.moved.length} moved, ${result.skipped.length} skipped, ${result.errors.length} errors`,
-      result.errors.length > 0 ? 'warning' : 'success'
-    );
+    let statusMsg = `Organized: ${result.moved.length} moved, ${result.skipped.length} skipped`;
+    if (result.errors.length > 0) {
+      statusMsg += `, ${result.errors.length} error(s)`;
+      setStatus(statusMsg, 'warning');
+    } else {
+      setStatus(statusMsg, 'success');
+    }
 
     // Clear preview after organize
     state.preview = null;
@@ -536,7 +650,7 @@ function renderHistory() {
     return `
       <div class="history-entry">
         <div class="history-batch-id">
-          Batch ${batch.batch_id.substring(0, 8)} · ${status} · ${totalEntries} entries · ${undoneCount} undone
+          Batch ${batch.batch_id.substring(0, 8)} · <span style="color:${statusColor}">${status}</span> · ${totalEntries} entries · ${undoneCount} undone
         </div>
         <div class="history-details">
           ${batch.entries.slice(0, 5).map(e => {
@@ -555,6 +669,26 @@ function clearHistory() {
   state.undoableCount = 0;
   renderHistory();
   updateButtons();
+}
+
+// ─── Error Panel Rendering ───────────────────────────────────────────────────
+
+function renderErrors() {
+  if (errorCount) {
+    errorCount.textContent = state.errors.length > 0 ? ` (${state.errors.length})` : '';
+  }
+
+  if (state.errors.length === 0) {
+    errorList.innerHTML = '<div class="empty-state" style="font-size:0.82rem;color:var(--text-muted)">No errors occurred.</div>';
+    return;
+  }
+
+  errorList.innerHTML = state.errors.map((err, i) => `
+    <div class="error-entry">
+      <div class="error-filename">⚠ ${shortenPath(err.fileName, 50)}</div>
+      <div class="error-message">${err.message}</div>
+    </div>
+  `).join('');
 }
 
 // ─── Button States ───────────────────────────────────────────────────────────
@@ -675,12 +809,87 @@ loadConfigBtn.addEventListener('click', loadConfig);
 saveConfigBtn.addEventListener('click', saveConfig);
 reloadConfigBtn.addEventListener('click', reloadConfig);
 
+// ─── Error Panel Event Listeners ─────────────────────────────────────────────
+
+if (clearErrorsBtn) {
+  clearErrorsBtn.addEventListener('click', clearErrors);
+}
+if (toggleErrorsBtn) {
+  toggleErrorsBtn.addEventListener('click', toggleErrors);
+}
+
+// ─── Batch Progress Event Listener ────────────────────────────────────────────
+
+function setupBatchProgressListener() {
+  if (!state.tauriAvailable) return;
+
+  try {
+    // Use the Tauri event listener API
+    const tauri = (window as any).__TAURI__;
+    if (tauri && tauri.event) {
+      tauri.listen('batch-progress', (event: any) => {
+        try {
+          const data: BatchProgressEvent = typeof event.payload === 'string'
+            ? JSON.parse(event.payload)
+            : event.payload;
+
+          state.currentBatchId = data.batch_id;
+          const percent = data.total > 0 ? Math.round((data.current / data.total) * 100) : 0;
+
+          switch (data.status.type) {
+            case 'Processing':
+              updateProgress(percent, data.status.data.file_name, data.status.data.file_index, data.total);
+              setStatus(`Processing: ${data.status.data.file_name} (${data.status.data.file_index + 1}/${data.total})`);
+              break;
+
+            case 'Moved':
+              updateProgress(percent, data.status.data.file_name, data.current, data.total);
+              setStatus(`✓ Moved: ${data.status.data.file_name}`, 'success');
+              break;
+
+            case 'Skipped':
+              updateProgress(percent, data.status.data.file_name, data.current, data.total);
+              setStatus(`⊘ Skipped: ${data.status.data.file_name}`, '');
+              break;
+
+            case 'Error':
+              updateProgress(percent, data.status.data.file_name, data.current, data.total);
+              addErrorEntry(data.status.data.file_name, data.status.data.error);
+              setStatus(`✕ Error: ${data.status.data.file_name}`, 'error');
+              break;
+
+            case 'BatchComplete':
+              setStatus(
+                `Batch ${data.status.data.batch_index + 1} complete: ${data.status.data.moved} moved, ${data.status.data.skipped} skipped, ${data.status.data.errors} errors`,
+                data.status.data.errors > 0 ? 'warning' : 'success'
+              );
+              break;
+
+            case 'Complete':
+              updateProgress(100, 'Complete', data.total, data.total);
+              setStatus(
+                `Done: ${data.status.data.total_moved} moved, ${data.status.data.total_skipped} skipped, ${data.status.data.total_errors} errors`,
+                data.status.data.total_errors > 0 ? 'warning' : 'success'
+              );
+              break;
+          }
+        } catch (parseErr) {
+          console.warn('Failed to parse batch progress event:', parseErr);
+        }
+      });
+    }
+  } catch (err) {
+    console.warn('Failed to set up batch progress listener:', err);
+  }
+}
+
 // ─── Initialize ──────────────────────────────────────────────────────────────
 
 async function init() {
   renderRules();
   renderPreview();
   renderHistory();
+  renderErrors();
   updateButtons();
 
   // Check Tauri availability
@@ -688,6 +897,7 @@ async function init() {
 
   if (state.tauriAvailable) {
     await refreshHistory();
+    setupBatchProgressListener();
   }
 }
 

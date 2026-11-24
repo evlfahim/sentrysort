@@ -36,7 +36,7 @@ Core logic is isolated in a pure TypeScript package exposing `organize(files, ru
 - [x] 8. Develop the Vite frontend with a rule configuration panel and live preview grid, then verify with `npm run dev`
 - [x] 9. Wire frontend actions to Tauri commands for preview and execution, then verify with `npm run tauri dev`
 - [x] 10. Add JSON-based rule persistence and hot-reload on config changes, then verify with `cat config/rules.json`
-- [ ] 11. Implement batch processing with progress indicators and error handling, then verify with `npm run tauri dev`
+- [x] 11. Implement batch processing with progress indicators and error handling, then verify with `npm run tauri dev`
 - [ ] 12. Write end-to-end integration tests simulating a full organize cycle, then verify with `npm run test:integration`
 - [ ] 13. Optimize file I/O with streaming and parallel processing for large folders, then verify with `npm run benchmark`
 - [ ] 14. Generate platform-specific desktop installers, then verify with `npm run tauri build`
