@@ -463,10 +463,18 @@ fn parse_age_threshold(value: &str) -> i64 {
     value.parse::<i64>().unwrap_or(0)
 }
 
+/// Check if a file extension is in a list of extensions (comma-separated or single).
+fn extension_matches(file_extension: &str, rule_value: &str) -> bool {
+    rule_value
+        .split(',')
+        .map(|e| e.trim().to_lowercase())
+        .any(|ext| ext == file_extension.to_lowercase())
+}
+
 /// Check if a file matches a single rule.
 fn match_file(file: &FileInfo, rule: &MatchRule) -> bool {
     match rule.match_type {
-        MatchType::Extension => file.extension == rule.value,
+        MatchType::Extension => extension_matches(&file.extension, &rule.value),
         MatchType::Name => {
             if let Ok(regex) = regex::Regex::new(&rule.value) {
                 regex.is_match(&file.name)
@@ -492,6 +500,17 @@ fn resolve_path(path: &str) -> String {
         .canonicalize()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| path.to_string())
+}
+
+/// Expand `~` (tilde) in a path to the user's home directory.
+/// For example, "~/Documents/Images" becomes "/home/user/Documents/Images".
+fn expand_home(path: &str) -> String {
+    if let Some(stripped) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return format!("{}/{}", home, stripped);
+        }
+    }
+    path.to_string()
 }
 
 /// Get the directory part of a path.
@@ -569,8 +588,8 @@ fn preview_organize(
 
         if let Some(rule) = find_matching_rule(file, &rules) {
             matched_count += 1;
-            let target_path = format!("{}/{}", rule.target_dir, file.name);
-            target_dirs.insert(rule.target_dir.clone());
+            let target_path = format!("{}/{}", expand_home(&rule.target_dir), file.name);
+            target_dirs.insert(expand_home(&rule.target_dir));
             previews.push(PreviewEntry {
                 source_path,
                 target_path,
@@ -672,9 +691,7 @@ async fn organize_files(
             })?;
 
             if let Some(rule) = find_matching_rule(file, &rules) {
-                let target_path = format!("{}/{}", rule.target_dir, file.name);
-
-                // Create target directory if it doesn't exist
+                let target_path = format!("{}/{}", expand_home(&rule.target_dir), file.name);
                 let target_dir = Path::new(&target_path).parent().unwrap_or(Path::new(""));
                 if let Err(e) = fs::create_dir_all(target_dir) {
                     let err_msg = format!("Failed to create target directory: {}", e);
@@ -891,7 +908,7 @@ async fn organize_files_parallel(
 
                 if let Some(rule_idx) = rule_idx {
                     let rule = &rules_clone[*rule_idx];
-                    let target_path = format!("{}/{}", rule.target_dir, file.name);
+                    let target_path = format!("{}/{}", expand_home(&rule.target_dir), file.name);
 
                     // Create target directory if needed
                     let target_dir = Path::new(&target_path).parent().unwrap_or(Path::new(""));

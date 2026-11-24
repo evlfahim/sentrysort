@@ -1,5 +1,6 @@
 import { existsSync, statSync } from 'node:fs';
-import { extname, basename, dirname, resolve } from 'node:path';
+import { extname, basename, dirname, resolve, join } from 'node:path';
+import os from 'node:os';
 
 /**
  * Extract the file extension (without dot, lowercase) from a file path.
@@ -108,4 +109,15 @@ export function buildFileInfoWithAge(
     name: getFileName(path),
     ageInDays,
   };
+}
+
+/**
+ * Expand `~` (tilde) in a path to the user's home directory.
+ * For example, "~/Documents/Images" becomes "/home/user/Documents/Images".
+ */
+export function expandHome(path: string): string {
+  if (path.startsWith('~/')) {
+    return join(os.homedir(), path.slice(2));
+  }
+  return path;
 }

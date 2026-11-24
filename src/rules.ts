@@ -36,12 +36,20 @@ export function parseAgeThreshold(value: string): number {
 }
 
 /**
+ * Check if a file extension is in a list of extensions (comma-separated or single).
+ */
+function extensionMatches(fileExtension: string, ruleValue: string): boolean {
+  const ruleExtensions = ruleValue.split(',').map((e) => e.trim().toLowerCase());
+  return ruleExtensions.includes(fileExtension.toLowerCase());
+}
+
+/**
  * Check if a file matches a single rule.
  */
 export function matchFile(file: FileInfo, rule: MatchRule): boolean {
   switch (rule.match.type) {
     case 'extension':
-      return file.extension === rule.match.value;
+      return extensionMatches(file.extension, rule.match.value);
     case 'name':
       try {
         const regex = new RegExp(rule.match.value);

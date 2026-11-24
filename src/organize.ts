@@ -1,3 +1,6 @@
+import { findMatchingRule as findMatchingRuleInternal } from './rules';
+import type { MatchRule as MatchRuleType } from './rules';
+
 export interface FileInfo {
   path: string;
   extension: string;
@@ -5,12 +8,8 @@ export interface FileInfo {
   ageInDays: number;
 }
 
-export interface MatchRule {
-  id: string;
-  name: string;
-  match: { type: string; value: string };
-  targetDir: string;
-}
+// Re-export MatchRule from rules.ts so consumers can use the same type
+export type MatchRule = MatchRuleType;
 
 export interface MoveResult {
   file: FileInfo;
@@ -33,6 +32,23 @@ export interface OrganizeResult {
   errors: ErrorResult[];
 }
 
+/**
+ * Find the first matching rule for a file.
+ * Re-exported from rules.ts for convenience.
+ */
+export function findMatchingRule(file: FileInfo, rules: MatchRule[]): MatchRule | null {
+  return findMatchingRuleInternal(file, rules);
+}
+
+/**
+ * Organize files according to rules.
+ * In dry-run mode, calculates target paths without moving files.
+ *
+ * @param files - Array of file info to organize.
+ * @param rules - Array of rules to match against.
+ * @param dryRun - If true, only calculates target paths without moving.
+ * @returns Result with moved, skipped, and errors arrays.
+ */
 export function organize(
   files: FileInfo[],
   rules: MatchRule[],
@@ -43,16 +59,11 @@ export function organize(
   const errors: ErrorResult[] = [];
 
   for (const file of files) {
-    let matched = false;
-    for (const rule of rules) {
-      if (rule.match.type === 'extension' && file.extension === rule.match.value) {
-        const targetPath = `${rule.targetDir}/${file.name}`;
-        moved.push({ file, targetPath });
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) {
+    const rule = findMatchingRule(file, rules);
+    if (rule) {
+      const targetPath = `${rule.targetDir}/${file.name}`;
+      moved.push({ file, targetPath });
+    } else {
       skipped.push({ file, reason: 'No matching rule' });
     }
   }

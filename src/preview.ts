@@ -1,6 +1,6 @@
 import { FileInfo } from './organize';
 import { MatchRule, findMatchingRule } from './rules';
-import { resolvePath, getDirectory } from './metadata';
+import { resolvePath, getDirectory, expandHome } from './metadata';
 
 /**
  * A single preview entry showing source → destination mapping.
@@ -75,8 +75,9 @@ export function preview(
 
     if (rule) {
       matchedCount++;
-      const targetPath = `${rule.targetDir}/${file.name}`;
-      targetDirs.add(rule.targetDir);
+      const expandedTargetDir = expandHome(rule.targetDir);
+      const targetPath = `${expandedTargetDir}/${file.name}`;
+      targetDirs.add(expandedTargetDir);
       previews.push({
         sourcePath,
         targetPath,

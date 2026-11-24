@@ -8,6 +8,7 @@ import {
   extractFileInfo,
   buildFileInfo,
   buildFileInfoWithAge,
+  expandHome,
 } from './metadata';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -177,5 +178,32 @@ describe('extractFileInfo', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('expandHome', () => {
+  it('expands ~/ to the home directory', () => {
+    const result = expandHome('~/Documents/Images');
+    expect(result).toContain('/Documents/Images');
+    expect(result.startsWith('~')).toBe(false);
+  });
+
+  it('expands ~/ with nested paths', () => {
+    const result = expandHome('~/Downloads/old-files');
+    expect(result).toContain('/Downloads/old-files');
+    expect(result.startsWith('~')).toBe(false);
+  });
+
+  it('returns the path unchanged if it does not start with ~/', () => {
+    expect(expandHome('/home/user/Documents')).toBe('/home/user/Documents');
+    expect(expandHome('relative/path')).toBe('relative/path');
+    expect(expandHome('./relative')).toBe('./relative');
+  });
+
+  it('handles ~/ at the end of a path', () => {
+    const result = expandHome('~/');
+    // ~/ should expand to the home directory
+    expect(result.startsWith('~')).toBe(false);
+    expect(result.endsWith('/')).toBe(false);
   });
 });
