@@ -1,314 +1,283 @@
 /**
- * Benchmark for parallel file I/O optimization.
+ * Benchmark for SentrySort file I/O.
  *
- * Creates a temporary directory with many test files, then measures
- * the time taken to organize them using both sequential and parallel
- * processing modes with actual file moves.
+ * Builds a synthetic Downloads folder in the OS temp directory and compares:
+ *   1. Directory listing: sync opendir listing vs streaming async listing
+ *   2. Organize: sequential (sync) vs parallel worker pool at several concurrencies
+ *   3. End-to-end streaming: listing and moving overlapped via organizeStream
  *
- * Key insight: Parallel I/O shines when files are large enough that
- * I/O time dominates over async overhead. For tiny files, sequential
- * is faster due to event-loop overhead.
+ * Fixture creation is excluded from timings. Every run also checks that each
+ * matched file landed in its target directory; the process exits with code 1
+ * if any run loses or misplaces files. Timings are informational only.
  *
  * Usage: npm run benchmark
+ * Env:   SENTRYSORT_BENCH_FILES (default 2000), SENTRYSORT_BENCH_RUNS (default 3),
+ *        SENTRYSORT_BENCH_FILE_KB (default 4)
  */
 
-import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { organize } from './organize';
-import { preview } from './preview';
-import { organizeParallel, organizeSequential, listFilesStreaming } from './parallel';
-import { FileInfo } from './organize';
+import { performance } from 'node:perf_hooks';
+import { FileInfo, OrganizeResult } from './organize';
 import { MatchRule } from './rules';
+import { preview } from './preview';
+import {
+  listFilesParallel,
+  listFilesStreaming,
+  organizeParallel,
+  organizeSequential,
+  organizeStream,
+  streamFiles,
+} from './parallel';
 
 // ─── Configuration ────────────────────────────────────────────────────────────
 
-const NUM_FILES_SMALL = 500;
-const NUM_FILES_LARGE = 2000;
-const CONCURRENCY = 4;
-const EXTENSIONS = ['jpg', 'png', 'pdf', 'docx', 'xlsx', 'mp3', 'mp4', 'zip', 'txt', 'csv'];
-const TARGET_DIRS = [
-  '/tmp/sentrysort-benchmark/images',
-  '/tmp/sentrysort-benchmark/documents',
-  '/tmp/sentrysort-benchmark/media',
-  '/tmp/sentrysort-benchmark/archives',
-  '/tmp/sentrysort-benchmark/text',
-];
+function envInt(name: string, fallback: number): number {
+  const value = Number.parseInt(process.env[name] ?? '', 10);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+const NUM_FILES = envInt('SENTRYSORT_BENCH_FILES', 2000);
+const RUNS = envInt('SENTRYSORT_BENCH_RUNS', 3);
+const FILE_KB = envInt('SENTRYSORT_BENCH_FILE_KB', 4);
+const CONCURRENCY_LEVELS = [4, 8, 16];
+const EXTENSIONS = ['jpg', 'png', 'pdf', 'docx', 'xlsx', 'mp3', 'mp4', 'zip', 'txt', 'csv', 'bin'];
+const CATEGORY_BY_EXT: Record<string, string> = {
+  jpg: 'Images',
+  png: 'Images',
+  pdf: 'Documents',
+  docx: 'Documents',
+  xlsx: 'Documents',
+  mp3: 'Media',
+  mp4: 'Media',
+  zip: 'Archives',
+  txt: 'Text',
+  csv: 'Text',
+};
 
-function createTestFiles(dir: string, count: number, fileSizeKB = 2): string[] {
-  const files: string[] = [];
-  const content = 'x'.repeat(fileSizeKB * 1024);
-  for (let i = 0; i < count; i++) {
-    const ext = EXTENSIONS[i % EXTENSIONS.length];
-    const name = `file_${String(i).padStart(4, '0')}.${ext}`;
-    const path = join(dir, name);
-    writeFileSync(path, content);
-    files.push(path);
+const root = mkdtempSync(join(tmpdir(), 'sentrysort-bench-'));
+const content = Buffer.alloc(FILE_KB * 1024, 'x');
+let failures = 0;
+
+// ─── Fixtures ─────────────────────────────────────────────────────────────────
+
+function fileNames(count: number): string[] {
+  return Array.from({ length: count }, (_, i) => `file_${String(i).padStart(6, '0')}.${EXTENSIONS[i % EXTENSIONS.length]}`);
+}
+
+function buildRules(targetRoot: string): MatchRule[] {
+  return Object.entries(CATEGORY_BY_EXT).map(([ext, category], i) => ({
+    id: String(i + 1),
+    name: `${category} (${ext})`,
+    match: { type: 'extension' as const, value: ext },
+    targetDir: join(targetRoot, category),
+  }));
+}
+
+function toFileInfos(names: string[]): FileInfo[] {
+  return names.map((name) => ({
+    path: name,
+    extension: name.slice(name.lastIndexOf('.') + 1),
+    name,
+    ageInDays: 0,
+  }));
+}
+
+interface Fixture {
+  sourceDir: string;
+  targetRoot: string;
+  names: string[];
+  files: FileInfo[];
+  rules: MatchRule[];
+}
+
+let fixtureCounter = 0;
+
+function createFixture(count: number): Fixture {
+  const dir = join(root, `run-${fixtureCounter++}`);
+  const sourceDir = join(dir, 'Downloads');
+  const targetRoot = join(dir, 'Sorted');
+  mkdirSync(sourceDir, { recursive: true });
+  const names = fileNames(count);
+  for (const name of names) {
+    writeFileSync(join(sourceDir, name), content);
   }
-  return files;
+  return { sourceDir, targetRoot, names, files: toFileInfos(names), rules: buildRules(targetRoot) };
 }
 
-function buildRules(): MatchRule[] {
-  return [
-    { id: '1', name: 'Images', match: { type: 'extension', value: 'jpg' }, targetDir: TARGET_DIRS[0] },
-    { id: '2', name: 'PNGs', match: { type: 'extension', value: 'png' }, targetDir: TARGET_DIRS[0] },
-    { id: '3', name: 'PDFs', match: { type: 'extension', value: 'pdf' }, targetDir: TARGET_DIRS[1] },
-    { id: '4', name: 'Word', match: { type: 'extension', value: 'docx' }, targetDir: TARGET_DIRS[1] },
-    { id: '5', name: 'Excel', match: { type: 'extension', value: 'xlsx' }, targetDir: TARGET_DIRS[1] },
-    { id: '6', name: 'Audio', match: { type: 'extension', value: 'mp3' }, targetDir: TARGET_DIRS[2] },
-    { id: '7', name: 'Video', match: { type: 'extension', value: 'mp4' }, targetDir: TARGET_DIRS[2] },
-    { id: '8', name: 'Archives', match: { type: 'extension', value: 'zip' }, targetDir: TARGET_DIRS[3] },
-    { id: '9', name: 'Text', match: { type: 'extension', value: 'txt' }, targetDir: TARGET_DIRS[4] },
-    { id: '10', name: 'CSV', match: { type: 'extension', value: 'csv' }, targetDir: TARGET_DIRS[4] },
-  ];
+function removeFixture(fixture: Fixture): void {
+  rmSync(join(fixture.sourceDir, '..'), { recursive: true, force: true });
 }
 
-function buildFileInfo(paths: string[]): FileInfo[] {
-  return paths.map((path) => {
-    const name = path.split('/').pop() || '';
-    const ext = name.includes('.') ? name.split('.').pop() || '' : '';
-    return { path: name, extension: ext, name, ageInDays: 0 };
-  });
-}
+// ─── Verification ─────────────────────────────────────────────────────────────
 
-function cleanTargetDirs(): void {
-  for (const dir of TARGET_DIRS) {
-    if (existsSync(dir)) {
-      rmSync(dir, { recursive: true, force: true });
-    }
+function verify(label: string, fixture: Fixture, result: OrganizeResult): void {
+  const expectedMoved = fixture.names.filter((n) => CATEGORY_BY_EXT[n.slice(n.lastIndexOf('.') + 1)]).length;
+  const expectedSkipped = fixture.names.length - expectedMoved;
+  const problems: string[] = [];
+
+  if (result.errors.length > 0) {
+    problems.push(`${result.errors.length} errors (first: ${result.errors[0].error})`);
+  }
+  if (result.moved.length !== expectedMoved) {
+    problems.push(`moved ${result.moved.length}, expected ${expectedMoved}`);
+  }
+  if (result.skipped.length !== expectedSkipped) {
+    problems.push(`skipped ${result.skipped.length}, expected ${expectedSkipped}`);
+  }
+
+  let landed = 0;
+  for (const category of new Set(Object.values(CATEGORY_BY_EXT))) {
+    const dir = join(fixture.targetRoot, category);
+    if (existsSync(dir)) landed += readdirSync(dir).length;
+  }
+  if (landed !== expectedMoved) {
+    problems.push(`${landed} files in target dirs, expected ${expectedMoved}`);
+  }
+  const leftInSource = readdirSync(fixture.sourceDir).length;
+  if (leftInSource !== expectedSkipped) {
+    problems.push(`${leftInSource} files left in source, expected ${expectedSkipped}`);
+  }
+
+  if (problems.length > 0) {
+    failures++;
+    console.error(`  ✗ ${label}: ${problems.join('; ')}`);
   }
 }
 
-function ensureTargetDirs(): void {
-  for (const dir of TARGET_DIRS) {
-    mkdirSync(dir, { recursive: true });
+// ─── Timing ───────────────────────────────────────────────────────────────────
+
+interface Stats {
+  avg: number;
+  min: number;
+}
+
+function stats(samples: number[]): Stats {
+  return {
+    avg: samples.reduce((a, b) => a + b, 0) / samples.length,
+    min: Math.min(...samples),
+  };
+}
+
+function fmt(s: Stats): string {
+  return `avg ${s.avg.toFixed(1).padStart(8)}ms  min ${s.min.toFixed(1).padStart(8)}ms`;
+}
+
+function throughput(s: Stats, count: number): string {
+  return `${Math.round(count / (s.avg / 1000)).toLocaleString()} files/s`;
+}
+
+async function timeOrganize(
+  label: string,
+  run: (fixture: Fixture) => OrganizeResult | Promise<OrganizeResult>,
+): Promise<Stats> {
+  const samples: number[] = [];
+  for (let i = 0; i < RUNS; i++) {
+    const fixture = createFixture(NUM_FILES);
+    const start = performance.now();
+    const result = await run(fixture);
+    samples.push(performance.now() - start);
+    verify(`${label} run ${i + 1}`, fixture, result);
+    removeFixture(fixture);
   }
-}
-
-function restoreFiles(dir: string, fileNames: string[]): void {
-  for (const name of fileNames) {
-    const src = join(dir, name);
-    if (!existsSync(src)) {
-      writeFileSync(src, 'x'.repeat(2048));
-    }
-  }
-}
-
-// ─── Benchmark Functions ──────────────────────────────────────────────────────
-
-function benchmarkPreview(files: FileInfo[], rules: MatchRule[]): { matched: number; unmatched: number; elapsed: number } {
-  const start = Date.now();
-  const result = preview(files, rules);
-  const elapsed = Date.now() - start;
-  return { matched: result.matchedFiles, unmatched: result.unmatchedFiles, elapsed };
-}
-
-function benchmarkSequential(files: FileInfo[], rules: MatchRule[], baseDir: string): { moved: number; skipped: number; elapsed: number } {
-  const start = Date.now();
-  const result = organizeSequential(files, rules, baseDir);
-  const elapsed = Date.now() - start;
-  return { moved: result.moved.length, skipped: result.skipped.length, elapsed };
-}
-
-async function benchmarkParallel(files: FileInfo[], rules: MatchRule[], baseDir: string, concurrency: number): Promise<{ moved: number; skipped: number; elapsed: number }> {
-  const start = Date.now();
-  const result = await organizeParallel(files, rules, baseDir, { concurrency });
-  const elapsed = Date.now() - start;
-  return { moved: result.moved.length, skipped: result.skipped.length, elapsed };
+  return stats(samples);
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
-async function main() {
-  const benchmarkDir = join(tmpdir(), 'sentrysort-benchmark-source');
-  const rules = buildRules();
-
-  // Clean up any previous benchmark data
-  if (existsSync(benchmarkDir)) {
-    rmSync(benchmarkDir, { recursive: true, force: true });
-  }
-  mkdirSync(benchmarkDir, { recursive: true });
-  cleanTargetDirs();
-
+async function main(): Promise<void> {
   console.log('SentrySort I/O Benchmark');
-  console.log('========================\n');
-  console.log(`Configuration:`);
-  console.log(`  Concurrency: ${CONCURRENCY}`);
-  console.log(`  Extensions: ${EXTENSIONS.join(', ')}`);
-  console.log(`  Target directories: ${TARGET_DIRS.length}\n`);
-
-  // ── Benchmark 1: Preview (dry-run) ──────────────────────────────────────────
-  console.log('Benchmark 1: Preview (dry-run)');
-  console.log('------------------------------');
-  const filePaths = createTestFiles(benchmarkDir, NUM_FILES_SMALL, 2);
-  const files = buildFileInfo(filePaths);
-
-  const previewResults: { matched: number; unmatched: number; elapsed: number }[] = [];
-  for (let i = 0; i < 5; i++) {
-    const r = benchmarkPreview(files, rules);
-    previewResults.push(r);
-  }
-  const previewAvg = previewResults.reduce((sum, r) => sum + r.elapsed, 0) / previewResults.length;
-  const firstPreview = previewResults[0];
-  console.log(`  Matched: ${firstPreview.matched} files`);
-  console.log(`  Unmatched: ${firstPreview.unmatched} files`);
-  console.log(`  Average time: ${previewAvg.toFixed(2)}ms (5 runs)`);
+  console.log('========================');
+  console.log(`  Files per run: ${NUM_FILES} x ${FILE_KB}KB`);
+  console.log(`  Runs per case: ${RUNS}`);
+  console.log(`  Concurrency:   ${CONCURRENCY_LEVELS.join(', ')}`);
+  console.log(`  Temp root:     ${root}`);
   console.log();
 
-  // ── Benchmark 2: Sequential organize (small files, 2KB) ─────────────────────
-  console.log('Benchmark 2: Sequential organize (small files, 2KB)');
-  console.log('----------------------------------------------------');
-  ensureTargetDirs();
-  const seqSmallResults: { moved: number; skipped: number; elapsed: number }[] = [];
-  for (let i = 0; i < 3; i++) {
-    const r = benchmarkSequential(files, rules, benchmarkDir);
-    seqSmallResults.push(r);
-    restoreFiles(benchmarkDir, filePaths.map(p => p.split('/').pop()!));
+  // ── 1. Listing ──────────────────────────────────────────────────────────────
+  console.log('1. Directory listing');
+  const listFixture = createFixture(NUM_FILES);
+  const syncSamples: number[] = [];
+  const asyncSamples: number[] = [];
+  for (let i = 0; i < RUNS; i++) {
+    let start = performance.now();
+    const syncList = listFilesStreaming(listFixture.sourceDir);
+    syncSamples.push(performance.now() - start);
+
+    start = performance.now();
+    const asyncList = await listFilesParallel(listFixture.sourceDir);
+    asyncSamples.push(performance.now() - start);
+
+    if (syncList.length !== NUM_FILES || asyncList.length !== NUM_FILES) {
+      failures++;
+      console.error(`  ✗ listing run ${i + 1}: sync=${syncList.length} async=${asyncList.length}, expected ${NUM_FILES}`);
+    }
   }
-  const seqSmallAvg = seqSmallResults.reduce((sum, r) => sum + r.elapsed, 0) / seqSmallResults.length;
-  const firstSeqSmall = seqSmallResults[0];
-  console.log(`  Moved: ${firstSeqSmall.moved} files`);
-  console.log(`  Skipped: ${firstSeqSmall.skipped} files`);
-  console.log(`  Average time: ${seqSmallAvg.toFixed(2)}ms (3 runs)`);
+  const syncList = stats(syncSamples);
+  const asyncList = stats(asyncSamples);
+  console.log(`  sync opendir listing      ${fmt(syncList)}  ${throughput(syncList, NUM_FILES)}`);
+  console.log(`  streaming async listing   ${fmt(asyncList)}  ${throughput(asyncList, NUM_FILES)}`);
+
+  const previewStart = performance.now();
+  const summary = preview(listFixture.files, listFixture.rules);
+  const previewMs = performance.now() - previewStart;
+  console.log(`  dry-run preview           ${previewMs.toFixed(1).padStart(8)}ms  (${summary.matchedFiles} matched, ${summary.unmatchedFiles} unmatched)`);
+  removeFixture(listFixture);
   console.log();
 
-  // ── Benchmark 3: Parallel organize (small files, 2KB) ───────────────────────
-  console.log('Benchmark 3: Parallel organize (small files, 2KB)');
-  console.log('--------------------------------------------------');
-  ensureTargetDirs();
-  const parSmallResults: { moved: number; skipped: number; elapsed: number }[] = [];
-  for (let i = 0; i < 3; i++) {
-    const r = await benchmarkParallel(files, rules, benchmarkDir, CONCURRENCY);
-    parSmallResults.push(r);
-    restoreFiles(benchmarkDir, filePaths.map(p => p.split('/').pop()!));
+  // ── 2. Organize ─────────────────────────────────────────────────────────────
+  console.log('2. Organize (move files into category folders)');
+  const sequential = await timeOrganize('sequential', (f) => organizeSequential(f.files, f.rules, f.sourceDir));
+  console.log(`  sequential (sync)         ${fmt(sequential)}  ${throughput(sequential, NUM_FILES)}`);
+
+  const parallelResults: Array<{ concurrency: number; s: Stats }> = [];
+  for (const concurrency of CONCURRENCY_LEVELS) {
+    const s = await timeOrganize(`parallel x${concurrency}`, (f) =>
+      organizeParallel(f.files, f.rules, f.sourceDir, { concurrency }),
+    );
+    parallelResults.push({ concurrency, s });
+    const label = `parallel x${concurrency}`.padEnd(25);
+    console.log(`  ${label} ${fmt(s)}  ${throughput(s, NUM_FILES)}  (${(sequential.avg / s.avg).toFixed(2)}x)`);
   }
-  const parSmallAvg = parSmallResults.reduce((sum, r) => sum + r.elapsed, 0) / parSmallResults.length;
-  const firstParSmall = parSmallResults[0];
-  console.log(`  Moved: ${firstParSmall.moved} files`);
-  console.log(`  Skipped: ${firstParSmall.skipped} files`);
-  console.log(`  Average time: ${parSmallAvg.toFixed(2)}ms (3 runs)`);
-  console.log(`  Sequential time: ${seqSmallAvg.toFixed(2)}ms`);
-  console.log(`  Speedup: ${(seqSmallAvg / parSmallAvg).toFixed(2)}x`);
-  console.log(`  Note: For small files, async overhead may exceed I/O time.`);
   console.log();
 
-  // ── Benchmark 4: Parallel organize (LARGE files, 1MB) ───────────────────────
-  console.log('Benchmark 4: Parallel organize (LARGE files, 1MB)');
-  console.log('--------------------------------------------------');
-  const largeDir = join(tmpdir(), 'sentrysort-benchmark-large');
-  mkdirSync(largeDir, { recursive: true });
-  const largeFilePaths = createTestFiles(largeDir, NUM_FILES_SMALL, 1024); // 1MB each
-  const largeFiles = buildFileInfo(largeFilePaths);
+  // ── 3. End-to-end streaming ─────────────────────────────────────────────────
+  console.log('3. End-to-end: list + organize');
+  const listThenSeq = await timeOrganize('list+sequential', (f) => {
+    const listed = listFilesStreaming(f.sourceDir);
+    return organizeSequential(listed, f.rules, undefined);
+  });
+  console.log(`  list then sequential      ${fmt(listThenSeq)}  ${throughput(listThenSeq, NUM_FILES)}`);
 
-  ensureTargetDirs();
-  const seqLargeResults: { moved: number; skipped: number; elapsed: number }[] = [];
-  for (let i = 0; i < 3; i++) {
-    const r = benchmarkSequential(largeFiles, rules, largeDir);
-    seqLargeResults.push(r);
-    restoreFiles(largeDir, largeFilePaths.map(p => p.split('/').pop()!));
-  }
-  const seqLargeAvg = seqLargeResults.reduce((sum, r) => sum + r.elapsed, 0) / seqLargeResults.length;
-  const firstSeqLarge = seqLargeResults[0];
-  console.log(`  Sequential moved: ${firstSeqLarge.moved} files`);
-  console.log(`  Sequential skipped: ${firstSeqLarge.skipped} files`);
-  console.log(`  Sequential average time: ${seqLargeAvg.toFixed(2)}ms (3 runs)`);
-  console.log();
-
-  ensureTargetDirs();
-  const parLargeResults: { moved: number; skipped: number; elapsed: number }[] = [];
-  for (let i = 0; i < 3; i++) {
-    const r = await benchmarkParallel(largeFiles, rules, largeDir, CONCURRENCY);
-    parLargeResults.push(r);
-    restoreFiles(largeDir, largeFilePaths.map(p => p.split('/').pop()!));
-  }
-  const parLargeAvg = parLargeResults.reduce((sum, r) => sum + r.elapsed, 0) / parLargeResults.length;
-  const firstParLarge = parLargeResults[0];
-  console.log(`  Moved: ${firstParLarge.moved} files`);
-  console.log(`  Skipped: ${firstParLarge.skipped} files`);
-  console.log(`  Average time: ${parLargeAvg.toFixed(2)}ms (3 runs)`);
-  console.log(`  Sequential time: ${seqLargeAvg.toFixed(2)}ms`);
-  console.log(`  Speedup: ${(seqLargeAvg / parLargeAvg).toFixed(2)}x`);
-  console.log(`  Note: For large files, parallel I/O provides real speedup.`);
-  console.log();
-
-  // ── Benchmark 5: Large file set (2000 files, 1MB) ───────────────────────────
-  console.log('Benchmark 5: Large file set (2000 files, 1MB)');
-  console.log('----------------------------------------------');
-  const veryLargeDir = join(tmpdir(), 'sentrysort-benchmark-verylarge');
-  mkdirSync(veryLargeDir, { recursive: true });
-  const veryLargeFilePaths = createTestFiles(veryLargeDir, NUM_FILES_LARGE, 1024);
-  const veryLargeFiles = buildFileInfo(veryLargeFilePaths);
-
-  ensureTargetDirs();
-  const seqVeryLargeResults: { moved: number; elapsed: number }[] = [];
-  for (let i = 0; i < 3; i++) {
-    const r = benchmarkSequential(veryLargeFiles, rules, veryLargeDir);
-    seqVeryLargeResults.push(r);
-    restoreFiles(veryLargeDir, veryLargeFilePaths.map(p => p.split('/').pop()!));
-  }
-  const seqVeryLargeAvg = seqVeryLargeResults.reduce((sum, r) => sum + r.elapsed, 0) / seqVeryLargeResults.length;
-  console.log(`  Files: ${veryLargeFiles.length}`);
-  console.log(`  Sequential organize: ${seqVeryLargeAvg.toFixed(2)}ms (3 runs)`);
-
-  ensureTargetDirs();
-  const parVeryLargeResults: { moved: number; elapsed: number }[] = [];
-  for (let i = 0; i < 3; i++) {
-    const r = await benchmarkParallel(veryLargeFiles, rules, veryLargeDir, CONCURRENCY);
-    parVeryLargeResults.push(r);
-    restoreFiles(veryLargeDir, veryLargeFilePaths.map(p => p.split('/').pop()!));
-  }
-  const parVeryLargeAvg = parVeryLargeResults.reduce((sum, r) => sum + r.elapsed, 0) / parVeryLargeResults.length;
-  console.log(`  Parallel organize: ${parVeryLargeAvg.toFixed(2)}ms (3 runs)`);
-  console.log(`  Speedup: ${(seqVeryLargeAvg / parVeryLargeAvg).toFixed(2)}x`);
-  console.log();
-
-  // ── Benchmark 6: Streaming directory listing ────────────────────────────────
-  console.log('Benchmark 6: Streaming directory listing');
-  console.log('-----------------------------------------');
-  const streamDir = join(tmpdir(), 'sentrysort-benchmark-stream');
-  mkdirSync(streamDir, { recursive: true });
-  createTestFiles(streamDir, 1000, 2);
-
-  const streamResults: number[] = [];
-  for (let i = 0; i < 5; i++) {
-    const start = Date.now();
-    listFilesStreaming(streamDir);
-    streamResults.push(Date.now() - start);
-  }
-  const streamAvg = streamResults.reduce((a, b) => a + b, 0) / streamResults.length;
-  console.log(`  1000 files listed: ${streamAvg.toFixed(2)}ms (5 runs)`);
-  console.log(`  Files per second: ${(1000 / (streamAvg / 1000)).toFixed(0)}`);
+  const best = parallelResults.reduce((a, b) => (b.s.avg < a.s.avg ? b : a));
+  const streamed = await timeOrganize('stream+parallel', (f) =>
+    organizeStream(streamFiles(f.sourceDir), f.rules, undefined, { concurrency: best.concurrency }),
+  );
+  const streamLabel = `streamed parallel x${best.concurrency}`.padEnd(25);
+  console.log(`  ${streamLabel} ${fmt(streamed)}  ${throughput(streamed, NUM_FILES)}  (${(listThenSeq.avg / streamed.avg).toFixed(2)}x)`);
   console.log();
 
   // ── Summary ─────────────────────────────────────────────────────────────────
   console.log('Summary');
   console.log('=======');
-  console.log(`  Preview (500 files, 2KB):      ${previewAvg.toFixed(2)}ms avg`);
-  console.log(`  Sequential (500 files, 2KB):   ${seqSmallAvg.toFixed(2)}ms avg`);
-  console.log(`  Parallel (500 files, 2KB):     ${parSmallAvg.toFixed(2)}ms avg (${(seqSmallAvg / parSmallAvg).toFixed(2)}x)`);
-  console.log(`  Sequential (500 files, 1MB):   ${seqLargeAvg.toFixed(2)}ms avg`);
-  console.log(`  Parallel (500 files, 1MB):     ${parLargeAvg.toFixed(2)}ms avg (${(seqLargeAvg / parLargeAvg).toFixed(2)}x)`);
-  console.log(`  Sequential (2000 files, 1MB):  ${seqVeryLargeAvg.toFixed(2)}ms avg`);
-  console.log(`  Parallel (2000 files, 1MB):    ${parVeryLargeAvg.toFixed(2)}ms avg (${(seqVeryLargeAvg / parVeryLargeAvg).toFixed(2)}x)`);
-  console.log(`  Streaming listing (1000):      ${streamAvg.toFixed(2)}ms avg`);
+  console.log(`  Best parallel concurrency: ${best.concurrency} (${(sequential.avg / best.s.avg).toFixed(2)}x vs sequential)`);
+  console.log(`  Streamed end-to-end:       ${(listThenSeq.avg / streamed.avg).toFixed(2)}x vs list-then-sequential`);
+  console.log('  Speedups depend on disk type, filesystem and antivirus scanning; correctness is what this run asserts.');
   console.log();
-  console.log('Key findings:');
-  console.log('  - Parallel I/O provides real speedup with large files where I/O dominates');
-  console.log('  - For tiny files, sequential is faster (async overhead > I/O time)');
-  console.log('  - Optimal concurrency depends on file size and disk type (SSD vs HDD)');
-  console.log('  - Streaming listing efficiently handles large directories');
-  console.log();
-
-  // Cleanup
-  console.log('Cleaning up benchmark files...');
-  rmSync(benchmarkDir, { recursive: true, force: true });
-  rmSync(largeDir, { recursive: true, force: true });
-  rmSync(veryLargeDir, { recursive: true, force: true });
-  rmSync(streamDir, { recursive: true, force: true });
-  cleanTargetDirs();
-  console.log('Done.');
 }
 
-main();
+main()
+  .catch((err) => {
+    failures++;
+    console.error('Benchmark crashed:', err);
+  })
+  .finally(() => {
+    rmSync(root, { recursive: true, force: true });
+    if (failures > 0) {
+      console.error(`FAILED: ${failures} correctness check(s) failed.`);
+      process.exitCode = 1;
+    } else {
+      console.log('OK: all files organized correctly in every run.');
+    }
+  });

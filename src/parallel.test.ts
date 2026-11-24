@@ -1,9 +1,20 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, mkdirSync, rmSync, writeFileSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync, readFileSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
-import { organizeParallel, organizeSequential, listFilesStreaming, ProgressEvent } from './parallel';
-import { FileInfo, MatchRule } from './organize';
+import { join } from 'node:path';
+import {
+  organizeParallel,
+  organizeSequential,
+  organizeStream,
+  listFilesStreaming,
+  listFilesParallel,
+  streamFiles,
+  moveFileAsync,
+  moveFileSync,
+  ProgressEvent,
+} from './parallel';
+import { FileInfo } from './organize';
+import { MatchRule } from './rules';
 
 describe('parallel', () => {
   let tempDir: string;
@@ -105,6 +116,7 @@ describe('parallel', () => {
       // Create a file, make it read-only, then try to move it
       const roFile = join(tempDir, 'readonly.jpg');
       writeFileSync(roFile, 'read only');
+      // Make it read-only where supported, restoring write access so cleanup can delete it
       try { chmodSync(roFile, 0o444); } catch { /* ignore */ }
 
       const roFileInfo = { path: 'readonly.jpg', extension: 'jpg', name: 'readonly.jpg', ageInDays: 0 };
@@ -114,6 +126,9 @@ describe('parallel', () => {
       mkdirSync(join(tempDir, 'Images'), { recursive: true });
 
       const result = organizeSequential([roFileInfo], roRules, tempDir);
+      for (const p of [roFile, join(tempDir, 'Images', 'readonly.jpg')]) {
+        try { chmodSync(p, 0o644); } catch { /* ignore */ }
+      }
       // On most systems, moving a read-only file still works (rename doesn't need write on source)
       // So we just verify the result is valid regardless
       expect(result.moved.length + result.skipped.length + result.errors.length).toBe(1);
@@ -309,6 +324,206 @@ describe('parallel', () => {
 
       const names = files.map((f) => f.name).sort();
       expect(names).toEqual(['a.txt', 'b.jpg']);
+    });
+
+    it('returns absolute paths, lowercase extensions and file age', () => {
+      const path = join(tempDir, 'Photo.JPG');
+      writeFileSync(path, 'img');
+      const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+      utimesSync(path, tenDaysAgo, tenDaysAgo);
+
+      const [file] = listFilesStreaming(tempDir);
+      expect(file.path).toBe(path);
+      expect(file.extension).toBe('jpg');
+      expect(file.ageInDays).toBe(10);
+    });
+  });
+
+  describe('streamFiles / listFilesParallel', () => {
+    it('streams every file in a large directory in small stat chunks', async () => {
+      for (let i = 0; i < 150; i++) {
+        writeFileSync(join(tempDir, `f_${i}.txt`), 'x');
+      }
+      mkdirSync(join(tempDir, 'sub'));
+
+      const seen: string[] = [];
+      for await (const file of streamFiles(tempDir, { statConcurrency: 7 })) {
+        seen.push(file.name);
+      }
+      expect(seen).toHaveLength(150);
+      expect(new Set(seen).size).toBe(150);
+    });
+
+    it('matches the sync listing, including recursion', async () => {
+      const subDir = join(tempDir, 'sub', 'deeper');
+      mkdirSync(subDir, { recursive: true });
+      writeFileSync(join(tempDir, 'a.txt'), 'a');
+      writeFileSync(join(tempDir, 'sub', 'b.jpg'), 'b');
+      writeFileSync(join(subDir, 'c.pdf'), 'c');
+
+      const flat = await listFilesParallel(tempDir);
+      expect(flat.map((f) => f.name)).toEqual(['a.txt']);
+
+      const deep = await listFilesParallel(tempDir, { recursive: true });
+      const sync = listFilesStreaming(tempDir, true);
+      expect(deep.map((f) => f.path).sort()).toEqual(sync.map((f) => f.path).sort());
+      expect(deep).toHaveLength(3);
+    });
+
+    it('yields nothing for a non-existent directory', async () => {
+      const files = await listFilesParallel(join(tempDir, 'missing'));
+      expect(files).toHaveLength(0);
+    });
+
+    it('can stop early without leaking the directory handle', async () => {
+      for (let i = 0; i < 20; i++) writeFileSync(join(tempDir, `f_${i}.txt`), 'x');
+      let count = 0;
+      for await (const _file of streamFiles(tempDir, { statConcurrency: 4 })) {
+        if (++count === 3) break;
+      }
+      expect(count).toBe(3);
+      // Directory can still be removed afterwards (handle closed)
+      rmSync(tempDir, { recursive: true, force: true });
+      expect(existsSync(tempDir)).toBe(false);
+    });
+  });
+
+  describe('organizeStream', () => {
+    it('organizes files while they are being listed', async () => {
+      const source = join(tempDir, 'Downloads');
+      mkdirSync(source);
+      for (let i = 0; i < 60; i++) {
+        writeFileSync(join(source, `doc_${i}.${i % 2 === 0 ? 'pdf' : 'xyz'}`), `doc ${i}`);
+      }
+      const targetDir = join(tempDir, 'Docs');
+      const rules: MatchRule[] = [
+        { id: 'pdf', name: 'PDFs', match: { type: 'extension', value: 'pdf' }, targetDir },
+      ];
+
+      const events: ProgressEvent[] = [];
+      const result = await organizeStream(streamFiles(source), rules, undefined, {
+        concurrency: 6,
+        batchSize: 25,
+        onProgress: (e) => events.push(e),
+      });
+
+      expect(result.moved).toHaveLength(30);
+      expect(result.skipped).toHaveLength(30);
+      expect(result.errors).toHaveLength(0);
+      for (let i = 0; i < 60; i += 2) {
+        expect(existsSync(join(targetDir, `doc_${i}.pdf`))).toBe(true);
+      }
+
+      const batches = events.filter((e) => e.status.type === 'batchComplete');
+      expect(batches).toHaveLength(3); // 25 + 25 + 10
+      const last = events[events.length - 1];
+      expect(last.status.type).toBe('complete');
+      expect(last.total).toBe(60);
+    });
+
+    it('accepts a plain iterable', async () => {
+      writeFileSync(join(tempDir, 'a.jpg'), 'a');
+      const rules: MatchRule[] = [
+        { id: 'img', name: 'Images', match: { type: 'extension', value: 'jpg' }, targetDir: join(tempDir, 'Images') },
+      ];
+      const result = await organizeStream([buildFileInfo('a.jpg')], rules, tempDir);
+      expect(result.moved).toHaveLength(1);
+    });
+  });
+
+  describe('worker pool behaviour', () => {
+    it('never exceeds the requested concurrency', async () => {
+      const targetDir = join(tempDir, 'Images');
+      const files: FileInfo[] = [];
+      for (let i = 0; i < 40; i++) {
+        const name = `p_${i}.jpg`;
+        writeFileSync(join(tempDir, name), 'x');
+        files.push(buildFileInfo(name));
+      }
+      const rules: MatchRule[] = [
+        { id: 'img', name: 'Images', match: { type: 'extension', value: 'jpg' }, targetDir },
+      ];
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      await organizeParallel(files, rules, tempDir, {
+        concurrency: 3,
+        onProgress: (e) => {
+          if (e.status.type === 'processing' && e.status.fileName.endsWith('.jpg')) {
+            inFlight++;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+          } else if (e.status.type === 'moved' || e.status.type === 'error') {
+            inFlight--;
+          }
+        },
+      });
+      expect(maxInFlight).toBeLessThanOrEqual(3);
+      expect(maxInFlight).toBeGreaterThan(0);
+    });
+
+    it('creates nested target directories on demand', async () => {
+      const targetDir = join(tempDir, 'Sorted', 'Images', '2026');
+      const files: FileInfo[] = [];
+      for (let i = 0; i < 10; i++) {
+        writeFileSync(join(tempDir, `n_${i}.jpg`), 'x');
+        files.push(buildFileInfo(`n_${i}.jpg`));
+      }
+      const rules: MatchRule[] = [
+        { id: 'img', name: 'Images', match: { type: 'extension', value: 'jpg' }, targetDir },
+      ];
+
+      const par = await organizeParallel(files, rules, tempDir, { concurrency: 5 });
+      expect(par.moved).toHaveLength(10);
+      expect(existsSync(join(targetDir, 'n_9.jpg'))).toBe(true);
+    });
+
+    it('reports missing source files as errors and keeps going', async () => {
+      writeFileSync(join(tempDir, 'real.jpg'), 'x');
+      const files = [buildFileInfo('ghost.jpg'), buildFileInfo('real.jpg')];
+      const rules: MatchRule[] = [
+        { id: 'img', name: 'Images', match: { type: 'extension', value: 'jpg' }, targetDir: join(tempDir, 'Images') },
+      ];
+
+      const par = await organizeParallel(files, rules, tempDir, { concurrency: 2 });
+      expect(par.moved.map((m) => m.file.name)).toEqual(['real.jpg']);
+      expect(par.errors).toHaveLength(1);
+      expect(par.errors[0].error).toMatch(/Failed to move file/);
+    });
+
+    it('uses absolute file paths as-is even when baseDir is given', async () => {
+      const abs = join(tempDir, 'abs.jpg');
+      writeFileSync(abs, 'x');
+      const rules: MatchRule[] = [
+        { id: 'img', name: 'Images', match: { type: 'extension', value: 'jpg' }, targetDir: join(tempDir, 'Images') },
+      ];
+      const file: FileInfo = { path: abs, extension: 'jpg', name: 'abs.jpg', ageInDays: 0 };
+
+      const seq = organizeSequential([file], rules, join(tempDir, 'elsewhere'));
+      expect(seq.moved).toHaveLength(1);
+      expect(existsSync(join(tempDir, 'Images', 'abs.jpg'))).toBe(true);
+    });
+  });
+
+  describe('moveFileAsync / moveFileSync', () => {
+    it('moves file content and removes the source', async () => {
+      const src = join(tempDir, 'src.bin');
+      const dest = join(tempDir, 'dest.bin');
+      writeFileSync(src, 'payload');
+
+      await moveFileAsync(src, dest);
+      expect(existsSync(src)).toBe(false);
+      expect(readFileSync(dest, 'utf8')).toBe('payload');
+
+      const back = join(tempDir, 'back.bin');
+      moveFileSync(dest, back);
+      expect(existsSync(dest)).toBe(false);
+      expect(readFileSync(back, 'utf8')).toBe('payload');
+      expect(statSync(back).size).toBe(7);
+    });
+
+    it('rejects when the source does not exist', async () => {
+      await expect(moveFileAsync(join(tempDir, 'nope'), join(tempDir, 'x'))).rejects.toThrow();
+      expect(() => moveFileSync(join(tempDir, 'nope'), join(tempDir, 'x'))).toThrow();
     });
   });
 });
