@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 use tauri::Emitter;
 use tauri::Manager;
@@ -777,6 +779,287 @@ fn emit_progress(app: &tauri::AppHandle, batch_id: &str, total: usize, current: 
     Ok(())
 }
 
+
+/// Extract all entries from a TransactionLogInner (for merging parallel results).
+fn cloned_entries_from_inner(inner: &TransactionLogInner) -> Vec<TransactionEntry> {
+    let mut entries = Vec::new();
+    for batch in &inner.batches {
+        for entry in &batch.entries {
+            entries.push(entry.clone());
+        }
+    }
+    entries
+}
+
+// ─── Parallel Processing ─────────────────────────────────────────────────────
+
+/// Process files in parallel using tokio spawn_blocking.
+/// Each file is processed independently, and results are collected and returned.
+/// Progress events are emitted for each file as it completes.
+async fn organize_files_parallel(
+    files: Vec<FileInfo>,
+    rules: Vec<MatchRule>,
+    base_dir: Option<String>,
+    log: tauri::State<'_, TransactionLog>,
+    app: tauri::AppHandle,
+    concurrency: usize,
+) -> Result<OrganizeResult, String> {
+    if files.is_empty() {
+        return Ok(OrganizeResult {
+            moved: Vec::new(),
+            skipped: Vec::new(),
+            errors: Vec::new(),
+        });
+    }
+
+    let total = files.len();
+    let concurrency = concurrency.max(1).min(total);
+
+    info!("Starting parallel organize with {} files, concurrency={}", total, concurrency);
+
+    // Pre-compute match results for all files (CPU-bound, no I/O)
+    let file_matches: Vec<Option<usize>> = files
+        .iter()
+        .enumerate()
+        .map(|(_i, file)| {
+            find_matching_rule(file, &rules).map(|matched_rule| {
+                rules.iter().position(|rule| std::ptr::eq(rule, matched_rule)).unwrap()
+            })
+        })
+        .collect();
+
+    // Start a transaction batch and clone the log for parallel tasks
+    let (batch_id, log_clone) = {
+        let mut guard = log.lock().unwrap();
+        let batch_id = guard.start_batch();
+        let cloned_inner = guard.batches.clone();
+        (batch_id, Arc::new(std::sync::Mutex::new(TransactionLogInner { batches: cloned_inner })))
+    };
+    // log_guard is dropped here
+
+    // Emit batch start progress
+    emit_progress(&app, &batch_id, total, 0, BatchProgressStatus::Processing {
+        file_name: format!("{} files to process (parallel, {} workers)", total, concurrency),
+        file_index: 0,
+    })?;
+
+    // Use an atomic counter for tracking progress
+    let completed = Arc::new(AtomicUsize::new(0));
+
+    // Process files in parallel chunks
+    let chunks: Vec<Vec<(usize, FileInfo, Option<usize>, String)>> = files
+        .into_iter()
+        .enumerate()
+        .map(|(i, file)| {
+            let source_path = if let Some(ref base) = base_dir {
+                format!("{}/{}", base, file.path)
+            } else {
+                file.path.clone()
+            };
+            (i, file, file_matches[i].clone(), source_path)
+        })
+        .collect::<Vec<_>>()
+        .chunks(concurrency)
+        .map(|chunk| chunk.to_vec())
+        .collect();
+
+    let mut moved: Vec<MoveResult> = Vec::with_capacity(total);
+    let mut skipped: Vec<SkipResult> = Vec::new();
+    let mut errors: Vec<ErrorResult> = Vec::new();
+
+    // Spawn tasks for each chunk
+    let mut handles = Vec::new();
+
+    for chunk in chunks {
+        let app_clone = app.clone();
+        let batch_id_clone = batch_id.clone();
+        let completed_clone = Arc::clone(&completed);
+        let log_clone = Arc::clone(&log_clone);
+
+        let rules_clone = rules.clone();
+        let handle = tokio::spawn(async move {
+            let mut local_moved: Vec<(usize, FileInfo, String)> = Vec::new();
+            let mut local_skipped: Vec<(usize, FileInfo, String)> = Vec::new();
+            let mut local_errors: Vec<(usize, FileInfo, String)> = Vec::new();
+
+            for (file_index, file, rule_idx, source_path) in &chunk {
+                // Emit processing progress
+                let _ = emit_progress(&app_clone, &batch_id_clone, total, *file_index, BatchProgressStatus::Processing {
+                    file_name: file.name.clone(),
+                    file_index: *file_index,
+                });
+
+                if let Some(rule_idx) = rule_idx {
+                    let rule = &rules_clone[*rule_idx];
+                    let target_path = format!("{}/{}", rule.target_dir, file.name);
+
+                    // Create target directory if needed
+                    let target_dir = Path::new(&target_path).parent().unwrap_or(Path::new(""));
+                    if let Err(e) = fs::create_dir_all(target_dir) {
+                        let err_msg = format!("Failed to create target directory: {}", e);
+                        warn!("Error creating dir for {}: {}", source_path, err_msg);
+                        local_errors.push((*file_index, file.clone(), err_msg.clone()));
+                        let _ = emit_progress(&app_clone, &batch_id_clone, total, *file_index, BatchProgressStatus::Error {
+                            file_name: file.name.clone(),
+                            error: err_msg,
+                        });
+                        continue;
+                    }
+
+                    // Move the file (blocking I/O)
+                    match fs::rename(&source_path, &target_path) {
+                        Ok(_) => {
+                            info!("Moved {} -> {}", source_path, target_path);
+                            local_moved.push((*file_index, file.clone(), target_path.clone()));
+                            // Record in transaction log
+                            {
+                                let mut lg = log_clone.lock().unwrap();
+                                lg.record_move(&source_path, &target_path, Some(rule.clone()));
+                            }
+                            let _ = emit_progress(&app_clone, &batch_id_clone, total, *file_index, BatchProgressStatus::Moved {
+                                file_name: file.name.clone(),
+                                target: target_path,
+                            });
+                        }
+                        Err(e) => {
+                            let err_msg = e.to_string();
+                            warn!("Failed to move {} -> {}: {}", source_path, target_path, err_msg);
+                            local_errors.push((*file_index, file.clone(), err_msg.clone()));
+                            let _ = emit_progress(&app_clone, &batch_id_clone, total, *file_index, BatchProgressStatus::Error {
+                                file_name: file.name.clone(),
+                                error: err_msg,
+                            });
+                        }
+                    }
+                } else {
+                    local_skipped.push((*file_index, file.clone(), "No matching rule".to_string()));
+                    let _ = emit_progress(&app_clone, &batch_id_clone, total, *file_index, BatchProgressStatus::Skipped {
+                        file_name: file.name.clone(),
+                        reason: "No matching rule".to_string(),
+                    });
+                }
+
+                // Update progress counter
+                completed_clone.fetch_add(1, Ordering::SeqCst);
+            }
+
+            (local_moved, local_skipped, local_errors)
+        });
+
+        handles.push(handle);
+    }
+
+    // Collect results from all parallel tasks
+    for handle in handles {
+        match handle.await {
+            Ok((local_moved, local_skipped, local_errors)) => {
+                for (_idx, file, target) in local_moved {
+                    moved.push(MoveResult { file, target_path: target });
+                }
+                for (_idx, file, reason) in local_skipped {
+                    skipped.push(SkipResult { file, reason });
+                }
+                for (_idx, file, error) in local_errors {
+                    errors.push(ErrorResult { file, error });
+                }
+            }
+            Err(e) => {
+                return Err(format!("Parallel task failed: {}", e));
+            }
+        }
+    }
+
+    // Merge log_clone entries back into the main log and commit
+    {
+        let mut main_guard = log.lock().unwrap();
+        let cloned_entries: Vec<TransactionEntry> = {
+            let cloned_guard = log_clone.lock().unwrap();
+            cloned_entries_from_inner(&cloned_guard)
+        };
+        for entry in cloned_entries {
+            main_guard.batches.last_mut().unwrap().entries.push(entry);
+        }
+        main_guard.commit();
+    }
+
+    // Emit final complete
+    emit_progress(&app, &batch_id, total, total, BatchProgressStatus::Complete {
+        total_moved: moved.len(),
+        total_skipped: skipped.len(),
+        total_errors: errors.len(),
+    })?;
+
+    Ok(OrganizeResult {
+        moved,
+        skipped,
+        errors,
+    })
+}
+
+/// Stream all files from a directory using walkdir for efficient traversal.
+/// Returns FileInfo for every file found, reading metadata in a streaming fashion.
+pub fn list_files_streaming(dir: &str, recursive: bool) -> Result<Vec<FileInfo>, String> {
+    let dir_path = Path::new(dir);
+    if !dir_path.exists() || !dir_path.is_dir() {
+        return Err(format!("Directory does not exist: {}", dir));
+    }
+
+    let mut files = Vec::new();
+
+    if recursive {
+        // Use walkdir for streaming recursive directory traversal
+        for entry in walkdir::WalkDir::new(dir_path).max_depth(1).into_iter().filter_map(|e| e.ok()) {
+            if let Ok(metadata) = entry.metadata() {
+                if metadata.is_file() {
+                    if let Some(info) = build_file_info(&entry.path().to_string_lossy()) {
+                        files.push(info);
+                    }
+                }
+            }
+        }
+    } else {
+        let entries = fs::read_dir(dir_path).map_err(|e| format!("Failed to read directory: {}", e))?;
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    if let Ok(metadata) = entry.metadata() {
+                        if metadata.is_file() {
+                            if let Some(info) = build_file_info(&entry.path().to_string_lossy()) {
+                                files.push(info);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to read directory entry: {}", e);
+                }
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+/// Execute an organize operation with parallel file I/O.
+/// Processes files concurrently using the specified concurrency level.
+#[tauri::command]
+async fn organize_files_parallel_cmd(
+    files: Vec<FileInfo>,
+    rules: Vec<MatchRule>,
+    base_dir: Option<String>,
+    log: tauri::State<'_, TransactionLog>,
+    app: tauri::AppHandle,
+    concurrency: usize,
+) -> Result<OrganizeResult, String> {
+    organize_files_parallel(files, rules, base_dir, log, app, concurrency).await
+}
+
+/// List files in a directory with streaming traversal.
+#[tauri::command]
+fn list_files_streaming_cmd(dir: String, recursive: bool) -> Result<Vec<FileInfo>, String> {
+    list_files_streaming(&dir, recursive)
+}
+
 #[tauri::command]
 async fn undo_all(log: tauri::State<'_, TransactionLog>) -> Result<UndoResult, String> {
     // First, collect the entries we need to undo (immutable borrow)
@@ -919,6 +1202,8 @@ pub fn run() {
             get_file_metadata,
             preview_organize,
             organize_files,
+            organize_files_parallel_cmd,
+            list_files_streaming_cmd,
             undo_all,
             get_transaction_log,
             get_undoable_count,
