@@ -39,5 +39,5 @@ Core logic is isolated in a pure TypeScript package exposing `organize(files, ru
 - [x] 11. Implement batch processing with progress indicators and error handling, then verify with `npm run tauri dev`
 - [x] 12. Write end-to-end integration tests simulating a full organize cycle, then verify with `npm run test:integration`
 - [x] 13. Optimize file I/O with streaming and parallel processing for large folders, then verify with `npm run benchmark`
-- [ ] 14. Generate platform-specific desktop installers, then verify with `npm run tauri build`
+- [x] 14. Generate platform-specific desktop installers, then verify with `npm run tauri build`
 - [ ] 15. Write README with run instructions and plugin conversion guide, then verify with `cat README.md`
