@@ -526,4 +526,75 @@ describe('parallel', () => {
       expect(() => moveFileSync(join(tempDir, 'nope'), join(tempDir, 'x'))).toThrow();
     });
   });
+
+  describe('tilde expansion in targetDir', () => {
+    it('expands ~ in targetDir for organizeSequential', () => {
+      const os = require('node:os');
+      const homeDir = os.homedir();
+      const targetDir = '~/SentrySortTest/Images';
+      const expandedTargetDir = join(homeDir, 'SentrySortTest', 'Images');
+
+      const file = createTestFile('photo.jpg', 'image data');
+      const files = [buildFileInfo('photo.jpg')];
+
+      const rules: MatchRule[] = [
+        { id: 'img', name: 'Images', match: { type: 'extension', value: 'jpg' }, targetDir },
+      ];
+
+      const result = organizeSequential(files, rules, tempDir);
+
+      expect(result.moved).toHaveLength(1);
+      expect(result.moved[0].targetPath).toBe(join(expandedTargetDir, 'photo.jpg'));
+      expect(existsSync(join(expandedTargetDir, 'photo.jpg'))).toBe(true);
+    });
+
+    it('expands ~ in targetDir for organizeParallel', async () => {
+      const os = require('node:os');
+      const homeDir = os.homedir();
+      const targetDir = '~/SentrySortTestParallel/Images';
+      const expandedTargetDir = join(homeDir, 'SentrySortTestParallel', 'Images');
+
+      const files: FileInfo[] = [];
+      for (let i = 0; i < 5; i++) {
+        const name = `photo_${i}.jpg`;
+        writeFileSync(join(tempDir, name), `image ${i}`);
+        files.push(buildFileInfo(name));
+      }
+
+      const rules: MatchRule[] = [
+        { id: 'img', name: 'Images', match: { type: 'extension', value: 'jpg' }, targetDir },
+      ];
+
+      const result = await organizeParallel(files, rules, tempDir, { concurrency: 2 });
+
+      expect(result.moved).toHaveLength(5);
+      for (let i = 0; i < 5; i++) {
+        expect(existsSync(join(expandedTargetDir, `photo_${i}.jpg`))).toBe(true);
+      }
+    });
+
+    it('expands ~ in targetDir for organizeStream', async () => {
+      const os = require('node:os');
+      const homeDir = os.homedir();
+      const targetDir = '~/SentrySortStream/Images';
+      const expandedTargetDir = join(homeDir, 'SentrySortStream', 'Images');
+
+      const source = join(tempDir, 'Downloads');
+      mkdirSync(source);
+      for (let i = 0; i < 5; i++) {
+        writeFileSync(join(source, `doc_${i}.jpg`), `doc ${i}`);
+      }
+
+      const rules: MatchRule[] = [
+        { id: 'img', name: 'Images', match: { type: 'extension', value: 'jpg' }, targetDir },
+      ];
+
+      const result = await organizeStream(streamFiles(source), rules, undefined);
+
+      expect(result.moved).toHaveLength(5);
+      for (let i = 0; i < 5; i++) {
+        expect(existsSync(join(expandedTargetDir, `doc_${i}.jpg`))).toBe(true);
+      }
+    });
+  });
 });

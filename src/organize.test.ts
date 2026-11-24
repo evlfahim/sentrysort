@@ -168,4 +168,41 @@ describe('organize', () => {
     const rule = findMatchingRule(file, rules);
     expect(rule).toBeNull();
   });
+
+  it('expands ~ in targetDir to the home directory', () => {
+    const os = require('node:os');
+    const homeDir = os.homedir();
+
+    const files = [
+      { path: '/tmp/photo.jpg', extension: 'jpg', name: 'photo.jpg', ageInDays: 1 },
+    ];
+    const rules = [
+      {
+        id: 'rule-1',
+        name: 'Images',
+        match: { type: 'extension', value: 'jpg' },
+        targetDir: '~/Pictures',
+      },
+    ];
+    const result = organize(files, rules);
+    expect(result.moved).toHaveLength(1);
+    expect(result.moved[0].targetPath).toBe(`${homeDir}/Pictures/photo.jpg`);
+  });
+
+  it('handles targetDir without ~ (absolute path) unchanged', () => {
+    const files = [
+      { path: '/tmp/photo.jpg', extension: 'jpg', name: 'photo.jpg', ageInDays: 1 },
+    ];
+    const rules = [
+      {
+        id: 'rule-1',
+        name: 'Images',
+        match: { type: 'extension', value: 'jpg' },
+        targetDir: '/home/user/Pictures',
+      },
+    ];
+    const result = organize(files, rules);
+    expect(result.moved).toHaveLength(1);
+    expect(result.moved[0].targetPath).toBe('/home/user/Pictures/photo.jpg');
+  });
 });

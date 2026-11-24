@@ -31,6 +31,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { FileInfo, MoveResult, SkipResult, ErrorResult, OrganizeResult } from './organize';
 import { MatchRule, findMatchingRule } from './rules';
+import { expandHome } from './metadata';
 
 // ─── Progress Callback Types ──────────────────────────────────────────────────
 
@@ -308,7 +309,8 @@ async function processSingleFileAsync(
   }
 
   const sourcePath = resolveSource(file, baseDir);
-  const targetPath = join(rule.targetDir, file.name);
+  const expandedTargetDir = expandHome(rule.targetDir);
+  const targetPath = join(expandedTargetDir, file.name);
 
   try {
     await dirs.ensure(dirname(targetPath));
@@ -336,7 +338,8 @@ function processSingleFileSync(
   }
 
   const sourcePath = resolveSource(file, baseDir);
-  const targetPath = join(rule.targetDir, file.name);
+  const expandedTargetDir = expandHome(rule.targetDir);
+  const targetPath = join(expandedTargetDir, file.name);
   const targetDir = dirname(targetPath);
 
   if (!createdDirs.has(targetDir)) {

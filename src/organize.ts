@@ -1,5 +1,6 @@
 import { findMatchingRule as findMatchingRuleInternal } from './rules';
 import type { MatchRule as MatchRuleType } from './rules';
+import { expandHome } from './metadata';
 
 export interface FileInfo {
   path: string;
@@ -61,7 +62,8 @@ export function organize(
   for (const file of files) {
     const rule = findMatchingRule(file, rules);
     if (rule) {
-      const targetPath = `${rule.targetDir}/${file.name}`;
+      const expandedTargetDir = expandHome(rule.targetDir);
+      const targetPath = `${expandedTargetDir}/${file.name}`;
       moved.push({ file, targetPath });
     } else {
       skipped.push({ file, reason: 'No matching rule' });
